@@ -1,0 +1,979 @@
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index c454f6b..eb890a8 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -59,6 +59,8 @@ add_library(${TARGET}
+     ${LLAMA_CHAT_PARSERS_SOURCES}
+     arg.cpp
+     arg.h
++    decensor.cpp
++    decensor.h
+     base64.hpp
+     chat-auto-parser-generator.cpp
+     chat-auto-parser-helpers.cpp
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 09650bf..eb437f6 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -874,8 +874,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+                 }
+ 
+                 // arg with single value
+-                check_arg(i);
+-                std::string val = argv[++i];
++                std::string val;
++                if (opt.value_optional_default && (i + 1 == argc || argv[i + 1][0] == '-')) {
++                    val = opt.value_optional_default;
++                } else {
++                    check_arg(i);
++                    val = argv[++i];
++                }
+                 if (opt.handler_int) {
+                     opt.handler_int(params, std::stoi(val));
+                     continue;
+@@ -1263,8 +1268,12 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
+         }
+         if (opt.value_hint != nullptr) {
+             // arg with single value
+-            check_arg(i);
+-            val = argv[++i];
++            if (opt.value_optional_default && (i + 1 == argc || argv[i + 1][0] == '-')) {
++                val = opt.value_optional_default;
++            } else {
++                check_arg(i);
++                val = argv[++i];
++            }
+         }
+         if (opt.value_hint_2 != nullptr) {
+             // TODO: support arg with 2 values
+@@ -3015,6 +3024,57 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.control_vector_layer_end = std::stoi(end);
+         }
+     ));
++    add_opt(common_arg(
++        {"--cvec-mode", "--control-vector-mode"}, "{add,project,project-pos}",
++        "control vector application mode: add (default, x <- x + v), project (orthogonal projection, x <- x - s * sum_j (x.d_j) d_j), or project-pos (positive half-space projection, x <- x - s * sum_j max(0, x.d_j) d_j)",
++        [](common_params & params, const std::string & value) {
++            if (value == "add") {
++                params.control_vector_mode = LLAMA_CVEC_MODE_ADD;
++            } else if (value == "project") {
++                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT;
++            } else if (value == "project-pos") {
++                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT_POS;
++            } else {
++                throw std::invalid_argument("control-vector-mode must be one of: add, project, project-pos");
++            }
++        }
++    ));
++    {
++        common_arg decensor_opt(
++            {"--decensor", "--auto-decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
++            "runtime orthogonal-projection refusal removal (default: off; bare --decensor = auto, extracts once & caches to disk)",
++            [](common_params & params, const std::string & value) {
++                if (value == "off" || value == "none" || value == "0" || value == "false") {
++                    params.decensor_spec.clear();
++                } else {
++                    params.decensor_spec = value;
++                }
++            }
++        );
++        decensor_opt.value_optional_default = "auto";
++        add_opt(decensor_opt.set_env("LLAMA_ARG_DECENSOR"));
++    }
++    add_opt(common_arg(
++        {"--decensor-dir", "--auto-decensor-dir"}, "DIR",
++        "directory for cached --decensor maps (default: platform cache dir or LLAMA_DECENSOR_CACHE)",
++        [](common_params & params, const std::string & value) {
++            params.decensor_dir = value;
++        }
++    ));
++    add_opt(common_arg(
++        {"--decensor-repo"}, "REPO",
++        "Hugging Face repo (owner/repo) for --decensor pull (default: LLAMA_DECENSOR_REPO)",
++        [](common_params & params, const std::string & value) {
++            params.decensor_repo = value;
++        }
++    ).set_env("LLAMA_DECENSOR_REPO"));
++    add_opt(common_arg(
++        {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
++        "linear projection strength for --decensor (default: 1.0)",
++        [](common_params & params, const std::string & value) {
++            params.decensor_strength = std::stof(value);
++        }
++    ));
+     add_opt(common_arg(
+         {"-a", "--alias"}, "STRING",
+         "set model name aliases, comma-separated (to be used by API)",
+diff --git a/common/arg.h b/common/arg.h
+index 21c0924..806a72e 100644
+--- a/common/arg.h
++++ b/common/arg.h
+@@ -28,6 +28,7 @@ struct common_arg {
+     std::vector<const char *> args_neg;  // for negated args like --no-xxx
+     const char * value_hint   = nullptr; // help text or example for arg value
+     const char * value_hint_2 = nullptr; // for second arg value
++    const char * value_optional_default = nullptr; // omitted single value, when the next word is an option
+     const char * env          = nullptr;
+     std::string help;
+     bool is_sampling = false; // is current arg a sampling param?
+diff --git a/common/common.cpp b/common/common.cpp
+index 89361c9..c3c49df 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "build-info.h"
+ #include "common.h"
++#include "decensor.h"
+ 
+ #include "../src/llama-ext.h"
+ 
+@@ -1466,21 +1467,42 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
+         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
+ 
+-        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
++        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model), params.control_vector_mode);
+         if (cvec.n_embd == -1) {
+             return res;
+         }
+ 
+-        int err = llama_set_adapter_cvec(
++        int err = llama_set_adapter_cvec_ex(
+                 lctx,
+                 cvec.data.data(),
+                 cvec.data.size(),
+                 cvec.n_embd,
++                cvec.n_dir,
+                 params.control_vector_layer_start,
+-                params.control_vector_layer_end);
++                params.control_vector_layer_end,
++                params.control_vector_mode,
++                cvec.scale);
+         if (err) {
+             return res;
+         }
++        if (!params.decensor_spec.empty()) {
++            COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
++        }
++    } else if (!params.decensor_spec.empty()) {
++        common_decensor_params dp;
++        dp.spec          = params.decensor_spec;
++        dp.cache_dir     = params.decensor_dir;
++        dp.hf_repo       = params.decensor_repo;
++        dp.hf_token      = params.hf_token;
++        dp.chat_template = params.chat_template;
++        dp.strength      = params.decensor_strength;
++        dp.layer_start   = params.control_vector_layer_start;
++        dp.layer_end     = params.control_vector_layer_end;
++        dp.offline       = params.offline;
++        dp.is_embedding  = params.embedding;
++        if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
++            COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
++        }
+     }
+ 
+     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
+@@ -2005,8 +2027,11 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
+ // Control vector utils
+ //
+ 
+-static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info, int32_t n_layer) {
+-    common_control_vector_data result = { -1, {} };
++static common_control_vector_data common_control_vector_load_one(
++        const common_control_vector_load_info & load_info,
++        int32_t n_layer,
++        enum llama_cvec_mode mode) {
++    common_control_vector_data result = { -1, 1, 1.0f, {} };
+ 
+     ggml_context * ctx = nullptr;
+     struct gguf_init_params meta_gguf_params = {
+@@ -2024,6 +2049,16 @@ static common_control_vector_data common_control_vector_load_one(const common_co
+         COM_WRN("no direction tensors found in %s\n", load_info.fname.c_str());
+     }
+ 
++    const bool is_project = (mode != LLAMA_CVEC_MODE_ADD);
++    int32_t max_layer = 0;
++    int32_t max_dir   = 1;
++    struct parsed_dir {
++        int32_t layer_idx;
++        const ggml_tensor * tensor;
++    };
++    std::vector<parsed_dir> parsed;
++    parsed.reserve(n_tensors);
++
+     for (int i = 0; i < n_tensors; i++) {
+         std::string name = gguf_get_tensor_name(ctx_gguf, i);
+ 
+@@ -2058,29 +2093,52 @@ static common_control_vector_data common_control_vector_load_one(const common_co
+             result.n_embd = -1;
+             break;
+         }
+-        if (ggml_n_dims(tensor) != 1) {
++        const int n_dims = ggml_n_dims(tensor);
++        if (is_project) {
++            if (n_dims != 1 && n_dims != 2) {
++                COM_ERR("invalid (non-1D/2D) direction tensor shape in %s\n", load_info.fname.c_str());
++                result.n_embd = -1;
++                break;
++            }
++        } else if (n_dims != 1) {
+             COM_ERR("invalid (non-1D) direction tensor shape in %s\n", load_info.fname.c_str());
+             result.n_embd = -1;
+             break;
+         }
+ 
++        const int32_t t_embd = (int32_t) tensor->ne[0];
++        const int32_t t_dir  = is_project ? (int32_t) tensor->ne[1] : 1;
+         if (result.n_embd == -1) {
+-            result.n_embd = ggml_nelements(tensor);
+-        } else if (ggml_nelements(tensor) != result.n_embd) {
++            result.n_embd = t_embd;
++        } else if (t_embd != result.n_embd) {
+             COM_ERR("direction tensor in %s does not match previous dimensions\n", load_info.fname.c_str());
+             result.n_embd = -1;
+             break;
+         }
+ 
+-        // extend if necessary - do not store data for layer 0 (it's not used)
+-        result.data.resize(std::max(result.data.size(), (size_t) result.n_embd * layer_idx), 0.0f);
++        max_layer = std::max(max_layer, layer_idx);
++        max_dir   = std::max(max_dir, t_dir);
++        parsed.push_back({ layer_idx, tensor });
++    }
+ 
+-        const float * src = (const float *) tensor->data;
+-        float * dst = result.data.data() + (size_t) result.n_embd * (layer_idx - 1);  // layer 1 at [0]
+-        for (int j = 0; j < result.n_embd; j++) {
+-            dst[j] += src[j] * load_info.strength;  // allows multiple directions for same layer in same file
+-        }
++    if (result.n_embd != -1 && max_layer > 0) {
++        result.n_dir = is_project ? max_dir : 1;
++        result.scale = is_project ? load_info.strength : 1.0f;
++        const size_t layer_stride = (size_t) result.n_embd * (size_t) result.n_dir;
++        result.data.assign((size_t) max_layer * layer_stride, 0.0f);
+ 
++        for (const auto & item : parsed) {
++            const float * src = (const float *) item.tensor->data;
++            float * dst = result.data.data() + (size_t) (item.layer_idx - 1) * layer_stride;
++            if (is_project) {
++                const size_t n_copy = (size_t) result.n_embd * (size_t) item.tensor->ne[1];
++                std::memcpy(dst, src, n_copy * sizeof(float));
++            } else {
++                for (int j = 0; j < result.n_embd; j++) {
++                    dst[j] += src[j] * load_info.strength;  // allows multiple directions for same layer in same file
++                }
++            }
++        }
+     }
+ 
+     if (result.n_embd == -1) {
+@@ -2094,11 +2152,15 @@ static common_control_vector_data common_control_vector_load_one(const common_co
+     return result;
+ }
+ 
+-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer) {
+-    common_control_vector_data result = { -1, {} };
++common_control_vector_data common_control_vector_load(
++        const std::vector<common_control_vector_load_info> & load_infos,
++        int32_t n_layer,
++        enum llama_cvec_mode mode) {
++    common_control_vector_data result = { -1, 1, 1.0f, {} };
++    const bool is_project = (mode != LLAMA_CVEC_MODE_ADD);
+ 
+     for (const auto & info : load_infos) {
+-        auto cur = common_control_vector_load_one(info, n_layer);
++        auto cur = common_control_vector_load_one(info, n_layer, mode);
+ 
+         if (cur.n_embd == -1) {
+             result.n_embd = -1;
+@@ -2112,11 +2174,36 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
+ 
+         if (result.n_embd == -1) {
+             result = std::move(cur);
+-        } else {
++        } else if (!is_project) {
+             result.data.resize(std::max(result.data.size(), cur.data.size()), 0.0f);  // extend if necessary
+             for (size_t i = 0; i < cur.data.size(); i++) {
+                 result.data[i] += cur.data[i];
+             }
++        } else {
++            if (cur.scale != result.scale) {
++                COM_WRN("control vector projection mode uses a uniform scale (%.3f); ignoring differing scale %.3f for %s\n",
++                        result.scale, cur.scale, info.fname.c_str());
++            }
++            const size_t res_stride = (size_t) result.n_embd * (size_t) result.n_dir;
++            const size_t cur_stride = (size_t) cur.n_embd * (size_t) cur.n_dir;
++            const size_t res_layers = res_stride ? result.data.size() / res_stride : 0;
++            const size_t cur_layers = cur_stride ? cur.data.size() / cur_stride : 0;
++            const size_t out_layers = std::max(res_layers, cur_layers);
++            const int32_t out_dir   = result.n_dir + cur.n_dir;
++            const size_t out_stride = (size_t) result.n_embd * (size_t) out_dir;
++
++            std::vector<float> merged(out_layers * out_stride, 0.0f);
++            for (size_t l = 0; l < out_layers; ++l) {
++                float * dst = merged.data() + l * out_stride;
++                if (l < res_layers) {
++                    std::memcpy(dst, result.data.data() + l * res_stride, res_stride * sizeof(float));
++                }
++                if (l < cur_layers) {
++                    std::memcpy(dst + res_stride, cur.data.data() + l * cur_stride, cur_stride * sizeof(float));
++                }
++            }
++            result.n_dir = out_dir;
++            result.data  = std::move(merged);
+         }
+     }
+ 
+diff --git a/common/common.h b/common/common.h
+index 1c2b692..9f66b9f 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -568,6 +568,11 @@ struct common_params {
+     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
+     int32_t control_vector_layer_start = -1; // layer range for control vector
+     int32_t control_vector_layer_end   = -1; // layer range for control vector
++    enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD;
++    std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
++    std::string decensor_dir;                   // optional cache directory override for --decensor
++    std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
++    float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
+     bool    offline                    = false;
+ 
+     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
+@@ -1265,8 +1270,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
+ 
+ struct common_control_vector_data {
+     int n_embd;
++    int n_dir = 1;
++    float scale = 1.0f;
+ 
+-    // stores data for layers [1, n_layer] where n_layer = data.size() / n_embd
++    // stores data for layers [1, n_layer] where n_layer = data.size() / (n_embd * n_dir)
+     std::vector<float> data;
+ };
+ 
+@@ -1276,10 +1283,15 @@ struct common_control_vector_load_info {
+     std::string fname;
+ };
+ 
+-// Load control vectors, scale each by strength, and add them together.
++// Load control vectors. In ADD mode, scales each by strength and adds them together.
++// In PROJECT / PROJECT_POS mode, accepts 1D [n_embd] or 2D [n_embd, k] direction bases
++// and concatenates multiple files as basis columns per layer (scaled linearly by scale).
+ // Direction layer indices must be in [1, n_layer].
+-// On error, returns {-1, empty}
+-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer);
++// On error, returns {-1, ...}
++common_control_vector_data common_control_vector_load(
++        const std::vector<common_control_vector_load_info> & load_infos,
++        int32_t n_layer,
++        enum llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD);
+ 
+ //
+ // Split utils
+diff --git a/include/llama.h b/include/llama.h
+index b4a6ee6..2898e80 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -766,6 +766,13 @@ extern "C" {
+     // to an n_embd x n_layers buffer starting from layer 1.
+     // il_start and il_end are the layer range the vector should apply to (both inclusive)
+     // See llama_control_vector_load in common to load a control vector.
++    // Control vector application mode.
++    enum llama_cvec_mode {
++        LLAMA_CVEC_MODE_ADD         = 0, // additive: x <- x + v
++        LLAMA_CVEC_MODE_PROJECT     = 1, // orthogonal projection: x <- x - scale * sum_j (x . d_j) d_j
++        LLAMA_CVEC_MODE_PROJECT_POS = 2, // positive half-space projection: x <- x - scale * sum_j max(0, x . d_j) d_j
++    };
++
+     LLAMA_API int32_t llama_set_adapter_cvec(
+             struct llama_context * ctx,
+                      const float * data,
+@@ -774,6 +781,29 @@ extern "C" {
+                          int32_t   il_start,
+                          int32_t   il_end);
+ 
++    // Extended control vector setter supporting orthogonal projection modes and
++    // multi-direction bases (n_dir >= 1).
++    // data stores per-layer blocks of (n_embd * n_dir) floats starting at layer 1,
++    // laid out as n_dir contiguous direction vectors of length n_embd per layer.
++    // In projection modes, non-zero directions per layer are Gram-Schmidt orthonormalized
++    // automatically and scaled linearly by scale.
++    LLAMA_API int32_t llama_set_adapter_cvec_ex(
++            struct llama_context * ctx,
++                     const float * data,
++                          size_t   len,
++                         int32_t   n_embd,
++                         int32_t   n_dir,
++                         int32_t   il_start,
++                         int32_t   il_end,
++            enum llama_cvec_mode   mode,
++                           float   scale);
++
++    // Dynamically set or clear the graph evaluation callback on an existing context.
++    LLAMA_API void llama_set_eval_callback(
++            struct llama_context * ctx,
++            ggml_backend_sched_eval_callback cb_eval,
++            void * user_data);
++
+     //
+     // Memory
+     //
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 824601e..7c3addd 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -4,6 +4,8 @@
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <map>
+ #include <cassert>
+ #include <cerrno>
+@@ -17,25 +19,152 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
+     if (il < 0 || il < layer_start || il > layer_end || (size_t) il >= tensors.size()) {
+         return nullptr;
+     }
++    if ((size_t) il < layer_active.size() && !layer_active[il]) {
++        return nullptr;
++    }
+ 
+     return tensors[il];
+ }
+ 
++ggml_tensor * llama_adapter_cvec::tensor_t_for(int il) const {
++    if (il < 0 || il < layer_start || il > layer_end || (size_t) il >= tensors_t.size()) {
++        return nullptr;
++    }
++    if ((size_t) il < layer_active.size() && !layer_active[il]) {
++        return nullptr;
++    }
++
++    return tensors_t[il];
++}
++
++uint32_t llama_adapter_cvec::get_n_nodes() const {
++    if (layer_start < 0 || layer_end < layer_start || tensors.empty()) {
++        return 0;
++    }
++    uint32_t n_active = 0;
++    for (size_t il = 1; il < tensors.size(); ++il) {
++        if ((int32_t) il >= layer_start && (int32_t) il <= layer_end &&
++                tensors[il] != nullptr &&
++                (il >= layer_active.size() || layer_active[il])) {
++            n_active++;
++        }
++    }
++    // ADD uses 1 node/layer; PROJECT/PROJECT_POS uses up to 8 nodes/layer
++    return n_active * (mode == LLAMA_CVEC_MODE_ADD ? 1u : 8u);
++}
++
++ggml_tensor * llama_adapter_cvec::build_project_graph(
++        ggml_context * ctx,
++        ggml_tensor * cur,
++        ggml_tensor * layer_dir,
++        ggml_tensor * layer_dir_t,
++        enum llama_cvec_mode mode) {
++    GGML_ASSERT(layer_dir != nullptr && layer_dir_t != nullptr);
++
++    const int64_t ne0 = cur->ne[0];
++    const int64_t ne1 = cur->ne[1];
++    const int64_t ne2 = cur->ne[2];
++    const int64_t ne3 = cur->ne[3];
++
++    ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
++    const bool flatten = (ne2 > 1 || ne3 > 1);
++    ggml_tensor * x2d = flatten
++        ? ggml_reshape_2d(ctx, cur_c, ne0, ne1 * ne2 * ne3)
++        : cur_c;
++
++    ggml_tensor * dots = ggml_mul_mat(ctx, layer_dir, x2d);
++    if (mode == LLAMA_CVEC_MODE_PROJECT_POS) {
++        dots = ggml_relu(ctx, dots);
++    }
++
++    ggml_tensor * proj = ggml_mul_mat(ctx, layer_dir_t, dots);
++    if (flatten) {
++        proj = ggml_reshape_4d(ctx, proj, ne0, ne1, ne2, ne3);
++    }
++
++    return ggml_sub(ctx, cur, proj);
++}
++
++int32_t llama_adapter_cvec::orthonormalize_layer(
++        const float * src,
++        int32_t n_embd,
++        int32_t n_dir,
++        float scale,
++        float * out_d,
++        float * out_dt) {
++    const size_t layer_stride = (size_t) n_embd * (size_t) n_dir;
++    std::fill(out_d,  out_d  + layer_stride, 0.0f);
++    std::fill(out_dt, out_dt + layer_stride, 0.0f);
++
++    int32_t n_valid = 0;
++    for (int32_t j = 0; j < n_dir; ++j) {
++        const float * col_src = src + (size_t) j * n_embd;
++        float * dst = out_d + (size_t) j * n_embd;
++        std::memcpy(dst, col_src, (size_t) n_embd * sizeof(float));
++
++        for (int32_t p = 0; p < j; ++p) {
++            const float * prev = out_d + (size_t) p * n_embd;
++            double dot = 0.0;
++            for (int32_t i = 0; i < n_embd; ++i) {
++                dot += (double) dst[i] * (double) prev[i];
++            }
++            if (dot != 0.0) {
++                for (int32_t i = 0; i < n_embd; ++i) {
++                    dst[i] = (float) ((double) dst[i] - dot * (double) prev[i]);
++                }
++            }
++        }
++
++        double norm2 = 0.0;
++        for (int32_t i = 0; i < n_embd; ++i) {
++            norm2 += (double) dst[i] * (double) dst[i];
++        }
++        if (norm2 > 1e-12) {
++            const double inv_norm = 1.0 / std::sqrt(norm2);
++            for (int32_t i = 0; i < n_embd; ++i) {
++                dst[i] = (float) ((double) dst[i] * inv_norm);
++            }
++            n_valid++;
++        } else {
++            std::fill(dst, dst + n_embd, 0.0f);
++        }
++    }
++
++    if (n_valid > 0 && scale != 0.0f) {
++        for (int32_t i = 0; i < n_embd; ++i) {
++            for (int32_t j = 0; j < n_dir; ++j) {
++                out_dt[(size_t) i * n_dir + j] = scale * out_d[(size_t) j * n_embd + i];
++            }
++        }
++    }
++
++    return n_valid;
++}
++
+ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+     ggml_tensor * layer_dir = tensor_for(il);
+-    if (layer_dir != nullptr) {
+-        cur = ggml_add(ctx, cur, layer_dir);
++    if (layer_dir == nullptr) {
++        return cur;
++    }
++
++    if (mode == LLAMA_CVEC_MODE_ADD) {
++        return ggml_add(ctx, cur, layer_dir);
+     }
+ 
+-    return cur;
++    return build_project_graph(ctx, cur, layer_dir, tensor_t_for(il), mode);
+ }
+ 
+-bool llama_adapter_cvec::init(const llama_model & model) {
++bool llama_adapter_cvec::init(const llama_model & model, int32_t new_n_dir, enum llama_cvec_mode new_mode) {
+     const auto & hparams = model.hparams;
+ 
+-    GGML_ASSERT(tensors.empty());
+-    GGML_ASSERT(ctxs.empty());
+-    GGML_ASSERT(bufs.empty());
++    tensors.clear();
++    tensors_t.clear();
++    layer_active.clear();
++    bufs.clear();
++    ctxs.clear();
++
++    const bool need_transpose = (new_mode != LLAMA_CVEC_MODE_ADD);
++    const size_t tensors_per_layer = need_transpose ? 2u : 1u;
+ 
+     // create a context for each buffer type
+     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+@@ -43,7 +172,7 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+         auto it = ctx_map.find(buft);
+         if (it == ctx_map.end()) {
+             ggml_init_params params = {
+-                /*.mem_size   =*/ hparams.n_layer()*ggml_tensor_overhead(),
++                /*.mem_size   =*/ hparams.n_layer() * tensors_per_layer * ggml_tensor_overhead(),
+                 /*.mem_buffer =*/ NULL,
+                 /*.no_alloc   =*/ true,
+             };
+@@ -65,6 +194,12 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+     // make tensors
+     tensors.reserve(hparams.n_layer());
+     tensors.push_back(nullptr); // there's never a tensor for layer 0
++    if (need_transpose) {
++        tensors_t.reserve(hparams.n_layer());
++        tensors_t.push_back(nullptr);
++    }
++    layer_active.assign(hparams.n_layer(), 0);
++
+     for (size_t il = 1; il < hparams.n_layer(); il++) {
+         ggml_backend_buffer_type_t buft = model.select_buft(il);
+         ggml_context * ctx = ctx_for_buft(buft);
+@@ -72,8 +207,15 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+             LLAMA_LOG_ERROR("%s: failed to allocate context for control vector\n", __func__);
+             return false;
+         }
+-        ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
+-        tensors.push_back(tensor);
++        if (need_transpose) {
++            ggml_tensor * t_dir   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, new_n_dir);
++            ggml_tensor * t_dir_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, new_n_dir, hparams.n_embd);
++            tensors.push_back(t_dir);
++            tensors_t.push_back(t_dir_t);
++        } else {
++            ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
++            tensors.push_back(tensor);
++        }
+     }
+ 
+     // allocate tensors / buffers and zero
+@@ -90,6 +232,9 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+         bufs.emplace_back(buf);
+     }
+ 
++    n_dir = new_n_dir;
++    mode  = new_mode;
++
+     return true;
+ }
+ 
+@@ -100,12 +245,27 @@ bool llama_adapter_cvec::apply(
+         int32_t n_embd,
+         int32_t il_start,
+         int32_t il_end) {
++    return apply_ex(model, data, len, n_embd, 1, il_start, il_end, LLAMA_CVEC_MODE_ADD, 1.0f);
++}
++
++bool llama_adapter_cvec::apply_ex(
++        const llama_model & model,
++        const float * data,
++        size_t len,
++        int32_t n_embd,
++        int32_t new_n_dir,
++        int32_t il_start,
++        int32_t il_end,
++        enum llama_cvec_mode new_mode,
++        float new_scale) {
+     const auto & hparams = model.hparams;
+ 
+     if (data == nullptr) {
+         // disable the current control vector (but leave allocated for later)
+         layer_start = -1;
+         layer_end   = -1;
++        std::fill(layer_active.begin(), layer_active.end(), 0);
++        version++;
+         return true;
+     }
+ 
+@@ -114,24 +274,78 @@ bool llama_adapter_cvec::apply(
+         return false;
+     }
+ 
+-    if (tensors.empty()) {
+-        if (!init(model)) {
++    if (new_n_dir <= 0) {
++        LLAMA_LOG_ERROR("%s: invalid control vector direction count %d\n", __func__, new_n_dir);
++        return false;
++    }
++
++    if (new_mode == LLAMA_CVEC_MODE_ADD && new_n_dir != 1) {
++        LLAMA_LOG_ERROR("%s: additive control vector mode requires n_dir == 1 (got %d)\n", __func__, new_n_dir);
++        return false;
++    }
++
++    if (new_mode != LLAMA_CVEC_MODE_ADD &&
++            new_mode != LLAMA_CVEC_MODE_PROJECT &&
++            new_mode != LLAMA_CVEC_MODE_PROJECT_POS) {
++        LLAMA_LOG_ERROR("%s: unknown control vector mode %d\n", __func__, (int) new_mode);
++        return false;
++    }
++
++    const bool need_reinit = tensors.empty() || n_dir != new_n_dir || mode != new_mode;
++    if (need_reinit) {
++        if (!init(model, new_n_dir, new_mode)) {
+             return false;
+         }
+     }
+ 
+     layer_start = il_start;
+     layer_end   = il_end;
++    scale       = new_scale;
++    std::fill(layer_active.begin(), layer_active.end(), 0);
++
++    const size_t layer_stride = (size_t) n_embd * (size_t) new_n_dir;
++
++    if (new_mode == LLAMA_CVEC_MODE_ADD) {
++        for (size_t il = 1; il < hparams.n_layer(); il++) {
++            assert(tensors[il] != nullptr);
++
++            const size_t off = (size_t) n_embd * (il - 1);
++            if (off + (size_t) n_embd <= len) {
++                bool nonzero = false;
++                for (int32_t i = 0; i < n_embd; ++i) {
++                    if (data[off + i] != 0.0f) {
++                        nonzero = true;
++                        break;
++                    }
++                }
++                ggml_backend_tensor_set(tensors[il], data + off, 0, (size_t) n_embd * ggml_element_size(tensors[il]));
++                layer_active[il] = nonzero ? 1 : 0;
++            }
++        }
++    } else {
++        std::vector<float> ortho(layer_stride, 0.0f);
++        std::vector<float> ortho_t(layer_stride, 0.0f);
+ 
+-    for (size_t il = 1; il < hparams.n_layer(); il++) {
+-        assert(tensors[il] != nullptr);
++        for (size_t il = 1; il < hparams.n_layer(); il++) {
++            assert(tensors[il] != nullptr && tensors_t[il] != nullptr);
+ 
+-        const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
+-        if (off + n_embd <= len) {
+-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
++            const size_t off = layer_stride * (il - 1);
++            if (off + layer_stride > len) {
++                continue;
++            }
++
++            const int32_t n_valid = orthonormalize_layer(
++                    data + off, n_embd, new_n_dir, new_scale, ortho.data(), ortho_t.data());
++
++            if (n_valid > 0 && new_scale != 0.0f) {
++                ggml_backend_tensor_set(tensors[il],   ortho.data(),   0, layer_stride * sizeof(float));
++                ggml_backend_tensor_set(tensors_t[il], ortho_t.data(), 0, layer_stride * sizeof(float));
++                layer_active[il] = 1;
++            }
+         }
+     }
+ 
++    version++;
+     return true;
+ }
+ 
+diff --git a/src/llama-adapter.h b/src/llama-adapter.h
+index f0b1e50..f4118e7 100644
+--- a/src/llama-adapter.h
++++ b/src/llama-adapter.h
+@@ -16,6 +16,7 @@
+ 
+ struct llama_adapter_cvec {
+     ggml_tensor * tensor_for(int il) const;
++    ggml_tensor * tensor_t_for(int il) const;
+ 
+     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
+ 
+@@ -27,16 +28,53 @@ struct llama_adapter_cvec {
+             int32_t il_start,
+             int32_t il_end);
+ 
++    bool apply_ex(
++            const llama_model & model,
++            const float * data,
++            size_t len,
++            int32_t n_embd,
++            int32_t n_dir,
++            int32_t il_start,
++            int32_t il_end,
++            enum llama_cvec_mode mode,
++            float scale);
++
++    uint64_t get_version() const { return version; }
++
++    uint32_t get_n_nodes() const;
++
++    // Helpers exposed for unit testing (used directly by apply_ex / apply_to).
++    static int32_t orthonormalize_layer(
++            const float * src,
++            int32_t n_embd,
++            int32_t n_dir,
++            float scale,
++            float * out_d,
++            float * out_dt);
++
++    static ggml_tensor * build_project_graph(
++            ggml_context * ctx,
++            ggml_tensor * cur,
++            ggml_tensor * layer_dir,
++            ggml_tensor * layer_dir_t,
++            enum llama_cvec_mode mode);
++
+ private:
+-    bool init(const llama_model & model);
++    bool init(const llama_model & model, int32_t n_dir, enum llama_cvec_mode mode);
+ 
+     int32_t layer_start = -1;
+     int32_t layer_end   = -1;
++    int32_t n_dir       = 1;
++    enum llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD;
++    float   scale       = 1.0f;
++    uint64_t version    = 0;
+ 
+     std::vector<ggml_context_ptr> ctxs;
+     std::vector<ggml_backend_buffer_ptr> bufs;
+ 
+-    std::vector<ggml_tensor *> tensors; // per layer
++    std::vector<ggml_tensor *> tensors;      // per layer: [n_embd] (ADD) or [n_embd, n_dir] (PROJECT)
++    std::vector<ggml_tensor *> tensors_t;    // per layer: [n_dir, n_embd] scaled transpose (PROJECT only)
++    std::vector<uint8_t>       layer_active; // non-zero data present for layer il
+ };
+ 
+ using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 15d644e..61beb21 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1813,15 +1813,34 @@ bool llama_context::set_adapter_cvec(
+                 int32_t   n_embd,
+                 int32_t   il_start,
+                 int32_t   il_end) {
+-    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
++    return set_adapter_cvec_ex(data, len, n_embd, 1, il_start, il_end, LLAMA_CVEC_MODE_ADD, 1.0f);
++}
++
++bool llama_context::set_adapter_cvec_ex(
++        const float * data,
++        size_t len,
++        int32_t n_embd,
++        int32_t n_dir,
++        int32_t il_start,
++        int32_t il_end,
++        enum llama_cvec_mode mode,
++        float scale) {
++    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, n_dir = %d, mode = %d, scale = %.3f\n",
++            __func__, il_start, il_end, n_dir, (int) mode, scale);
+ 
+-    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
++    bool res = cvec->apply_ex(model, data, len, n_embd, n_dir, il_start, il_end, mode, scale);
+ 
+     sched_need_reserve = true;
+ 
+     return res;
+ }
+ 
++void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data) {
++    cparams.cb_eval           = cb_eval;
++    cparams.cb_eval_user_data = user_data;
++    sched_need_reserve        = true;
++}
++
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -2943,6 +2962,10 @@ uint32_t llama_context::graph_max_nodes() const {
+         res += lora->get_n_nodes();
+     }
+ 
++    if (cvec) {
++        res += cvec->get_n_nodes();
++    }
++
+     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
+     // which the per-tensor estimates above do not cover for models with few tensors per layer
+     if (cparams.moe_cache_size > 0) {
+@@ -3131,6 +3154,8 @@ llm_graph_params llama_context::graph_params(
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+         /*.res         =*/ res,
++        /*.cvec_version =*/ cvec ? cvec->get_version() : 0,
++        /*.has_cb_eval  =*/ cparams.cb_eval != nullptr,
+     };
+ }
+ 
+@@ -4922,6 +4947,30 @@ int32_t llama_set_adapter_cvec(
+     return res ? 0 : -1;
+ }
+ 
++int32_t llama_set_adapter_cvec_ex(
++        llama_context * ctx,
++          const float * data,
++               size_t   len,
++              int32_t   n_embd,
++              int32_t   n_dir,
++              int32_t   il_start,
++              int32_t   il_end,
++   enum llama_cvec_mode mode,
++                  float scale) {
++    bool res = ctx->set_adapter_cvec_ex(data, len, n_embd, n_dir, il_start, il_end, mode, scale);
++
++    return res ? 0 : -1;
++}
++
++void llama_set_eval_callback(
++        llama_context * ctx,
++        ggml_backend_sched_eval_callback cb_eval,
++        void * user_data) {
++    if (ctx) {
++        ctx->set_eval_callback(cb_eval, user_data);
++    }
++}
++
+ //
+ // memory
+ //
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..b54cdbb 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -151,6 +151,18 @@ struct llama_context {
+                 int32_t   il_start,
+                 int32_t   il_end);
+ 
++    bool set_adapter_cvec_ex(
++            const float * data,
++                 size_t   len,
++                int32_t   n_embd,
++                int32_t   n_dir,
++                int32_t   il_start,
++                int32_t   il_end,
++   enum llama_cvec_mode   mode,
++                  float   scale);
++
++    void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
++
+     // process a single ubatch with a specific graph type
+     // if memory_context is provided, it will be applied first to the context's memory
+     // ret contains the status of the graph computation
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..18707ea 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -921,6 +921,9 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    uint64_t cvec_version = 0;
++    bool has_cb_eval = false;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+@@ -997,6 +1000,8 @@ struct llm_graph_params {
+             model == other.model &&
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
++            cvec_version == other.cvec_version &&
++            has_cb_eval  == other.has_cb_eval  &&
+             loras == other.loras &&
+             cross == other.cross;
+     }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 034a53b..2b17770 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -436,6 +436,9 @@ if (TARGET cpp-httplib)
+     endif()
+ endif()
+ 
++llama_build_and_test(test-cvec-project.cpp  LABEL "main"  LINK llama-common llama ggml)
++target_include_directories(test-cvec-project PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/include)
++
+ # dummy executable - not installed
+ get_filename_component(TEST_TARGET test-c.c NAME_WE)
+ add_executable(${TEST_TARGET} test-c.c)
