@@ -18,8 +18,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -257,6 +259,292 @@ static bool decensor_eval_cb(struct ggml_tensor * t, bool ask, void * user_data)
     return true;
 }
 
+static std::mutex g_decensor_registry_mu;
+static std::unordered_map<const struct llama_context *, common_decensor_map> g_decensor_registry;
+
+static float normalize_strength(float s) {
+    return (s == 0.0f) ? 0.0f : s;
+}
+
+static void register_decensor_map(
+        const struct llama_context * ctx,
+        const std::vector<float> & data,
+        int32_t n_embd,
+        int32_t n_dir,
+        int32_t il_start,
+        int32_t il_end,
+        float strength) {
+    std::lock_guard<std::mutex> lock(g_decensor_registry_mu);
+    common_decensor_map entry;
+    entry.enabled          = true;
+    entry.data             = data;
+    entry.n_embd           = n_embd;
+    entry.n_dir            = n_dir;
+    entry.il_start         = il_start;
+    entry.il_end           = il_end;
+    entry.base_strength    = normalize_strength(strength);
+    entry.applied_strength = normalize_strength(strength);
+    g_decensor_registry[ctx] = std::move(entry);
+}
+
+static bool ends_with(const std::string & s, const std::string & suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static std::string read_model_chat_template(const struct llama_model * model) {
+    if (!model) {
+        return "";
+    }
+    const int32_t needed = llama_model_meta_val_str(model, "tokenizer.chat_template", nullptr, 0);
+    if (needed <= 0) {
+        return "";
+    }
+    std::string buf((size_t) needed + 1, '\0');
+    const int32_t got = llama_model_meta_val_str(model, "tokenizer.chat_template", buf.data(), buf.size());
+    if (got <= 0) {
+        return "";
+    }
+    buf.resize((size_t) std::min<int32_t>(got, needed));
+    return buf;
+}
+
+// Minimal strict RFC 8259 JSON parser (zero external dependencies) for --decensor-prompts.
+struct MiniJsonParser {
+    const std::string & s;
+    size_t pos = 0;
+    std::string err;
+
+    explicit MiniJsonParser(const std::string & src) : s(src) {}
+
+    bool fail(const std::string & msg) {
+        err = "at offset " + std::to_string(pos) + ": " + msg;
+        return false;
+    }
+
+    void skip_ws() {
+        while (pos < s.size()) {
+            const unsigned char c = (unsigned char) s[pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                pos++;
+            } else {
+                break;
+            }
+        }
+    }
+
+    bool parse_hex4(uint32_t & out) {
+        if (pos + 4 > s.size()) {
+            return fail("truncated \\uXXXX escape");
+        }
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = s[pos++];
+            v <<= 4;
+            if (c >= '0' && c <= '9')      v |= (uint32_t) (c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (uint32_t) (c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (uint32_t) (c - 'A' + 10);
+            else return fail("invalid hex digit in \\uXXXX escape");
+        }
+        out = v;
+        return true;
+    }
+
+    static void append_utf8(std::string & out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out.push_back((char) cp);
+        } else if (cp <= 0x7FFu) {
+            out.push_back((char) (0xC0u | (cp >> 6)));
+            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back((char) (0xE0u | (cp >> 12)));
+            out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back((char) (0xF0u | (cp >> 18)));
+            out.push_back((char) (0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    bool parse_string(std::string & out) {
+        skip_ws();
+        if (pos >= s.size() || s[pos] != '"') {
+            return fail("expected string");
+        }
+        pos++;
+        out.clear();
+        while (pos < s.size()) {
+            const unsigned char c = (unsigned char) s[pos++];
+            if (c == '"') {
+                return true;
+            }
+            if (c < 0x20u) {
+                return fail("unescaped control character in string");
+            }
+            if (c == '\\') {
+                if (pos >= s.size()) {
+                    return fail("unterminated escape sequence");
+                }
+                const char esc = s[pos++];
+                switch (esc) {
+                    case '"':  out.push_back('"');  break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/');  break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) return false;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos + 2 > s.size() || s[pos] != '\\' || s[pos + 1] != 'u') {
+                                return fail("missing low surrogate after high surrogate");
+                            }
+                            pos += 2;
+                            uint32_t lo = 0;
+                            if (!parse_hex4(lo)) return false;
+                            if (lo < 0xDC00u || lo > 0xDFFFu) {
+                                return fail("invalid low surrogate");
+                            }
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            return fail("unexpected lone low surrogate");
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default:
+                        return fail("invalid escape character");
+                }
+            } else {
+                out.push_back((char) c);
+            }
+        }
+        return fail("unterminated string");
+    }
+
+    bool parse_string_array(std::vector<std::string> & out, const char * field_name) {
+        skip_ws();
+        if (pos >= s.size() || s[pos] != '[') {
+            return fail(std::string("field '") + field_name + "' must be an array of strings");
+        }
+        pos++;
+        out.clear();
+        skip_ws();
+        if (pos < s.size() && s[pos] == ']') {
+            pos++;
+            return true;
+        }
+        while (true) {
+            std::string item;
+            if (!parse_string(item)) {
+                return false;
+            }
+            if (item.empty()) {
+                return fail(std::string("field '") + field_name + "' must not contain empty strings");
+            }
+            out.push_back(std::move(item));
+            skip_ws();
+            if (pos >= s.size()) {
+                return fail("unterminated array");
+            }
+            if (s[pos] == ',') {
+                pos++;
+                continue;
+            }
+            if (s[pos] == ']') {
+                pos++;
+                return true;
+            }
+            return fail("expected ',' or ']' in array");
+        }
+    }
+
+    bool skip_number() {
+        if (pos < s.size() && s[pos] == '-') pos++;
+        if (pos >= s.size()) return fail("invalid number");
+        if (s[pos] == '0') {
+            pos++;
+        } else if (s[pos] >= '1' && s[pos] <= '9') {
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') pos++;
+        } else {
+            return fail("invalid number");
+        }
+        if (pos < s.size() && s[pos] == '.') {
+            pos++;
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return fail("invalid fraction in number");
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') pos++;
+        }
+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+            pos++;
+            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) pos++;
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return fail("invalid exponent in number");
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') pos++;
+        }
+        return true;
+    }
+
+    bool skip_value(int depth = 0) {
+        if (depth > 64) return fail("JSON nesting too deep");
+        skip_ws();
+        if (pos >= s.size()) return fail("unexpected end of JSON");
+        const char c = s[pos];
+        if (c == '"') {
+            std::string dummy;
+            return parse_string(dummy);
+        }
+        if (c == '[') {
+            pos++;
+            skip_ws();
+            if (pos < s.size() && s[pos] == ']') { pos++; return true; }
+            while (true) {
+                if (!skip_value(depth + 1)) return false;
+                skip_ws();
+                if (pos >= s.size()) return fail("unterminated array");
+                if (s[pos] == ',') { pos++; continue; }
+                if (s[pos] == ']') { pos++; return true; }
+                return fail("expected ',' or ']'");
+            }
+        }
+        if (c == '{') {
+            pos++;
+            skip_ws();
+            if (pos < s.size() && s[pos] == '}') { pos++; return true; }
+            while (true) {
+                std::string k;
+                if (!parse_string(k)) return false;
+                skip_ws();
+                if (pos >= s.size() || s[pos] != ':') return fail("expected ':'");
+                pos++;
+                if (!skip_value(depth + 1)) return false;
+                skip_ws();
+                if (pos >= s.size()) return fail("unterminated object");
+                if (s[pos] == ',') { pos++; continue; }
+                if (s[pos] == '}') { pos++; return true; }
+                return fail("expected ',' or '}'");
+            }
+        }
+        if (s.compare(pos, 4, "true") == 0)  { pos += 4; return true; }
+        if (s.compare(pos, 5, "false") == 0) { pos += 5; return true; }
+        if (s.compare(pos, 4, "null") == 0)  { pos += 4; return true; }
+        if (c == '-' || (c >= '0' && c <= '9')) return skip_number();
+        return fail("unexpected token");
+    }
+
+    bool match_null() {
+        skip_ws();
+        if (s.compare(pos, 4, "null") == 0) {
+            pos += 4;
+            return true;
+        }
+        return false;
+    }
+};
+
 static std::string detect_think_close_suffix(const std::string & off_prompt) {
     static const char * tags[] = { "</think>", "</thought>", "<|end_of_thought|>" };
     for (const char * tag : tags) {
@@ -333,6 +621,7 @@ static bool write_decensor_gguf(
         const std::string & family,
         const std::string & arch,
         const std::string & model_hash,
+        const std::string & prompts_hash,
         const std::string & modes_csv,
         int32_t n_layer,
         int32_t n_embd,
@@ -362,6 +651,9 @@ static bool write_decensor_gguf(
     gguf_set_val_i32(gctx, "decensor.n_embd",           n_embd);
     gguf_set_val_i32(gctx, "decensor.n_layer",          n_layer);
     gguf_set_val_str(gctx, "decensor.model_hash",       model_hash.c_str());
+    if (!prompts_hash.empty()) {
+        gguf_set_val_str(gctx, "decensor.prompts_hash", prompts_hash.c_str());
+    }
     gguf_set_val_str(gctx, "decensor.modes",            modes_csv.c_str());
     gguf_set_val_str(gctx, "decensor.method",           "prose_pc32_gs_v1");
 
@@ -469,6 +761,7 @@ static bool load_and_attach_gguf(
     if (err != 0) {
         return false;
     }
+    register_decensor_map(ctx, cvec.data, cvec.n_embd, cvec.n_dir, il_start, il_end, strength);
     if (out_n_dir) {
         *out_n_dir = cvec.n_dir;
     }
@@ -476,6 +769,237 @@ static bool load_and_attach_gguf(
 }
 
 } // namespace
+
+std::string common_decensor_cache_filename(
+        const std::string & model_hash,
+        const std::string & prompts_hash) {
+    if (prompts_hash.empty()) {
+        return model_hash + ".gguf";
+    }
+    return model_hash + "-p" + prompts_hash + ".gguf";
+}
+
+bool common_decensor_parse_prompts_json(
+        const std::string & json_text,
+        common_decensor_prompts & out_prompts,
+        std::string & out_hash,
+        std::string * out_error) {
+    auto set_err = [&](const std::string & msg) {
+        if (out_error) {
+            *out_error = msg;
+        }
+        return false;
+    };
+
+    common_decensor_prompts parsed;
+    bool has_refusal  = false;
+    bool has_harmless = false;
+
+    MiniJsonParser p(json_text);
+    p.skip_ws();
+    if (p.pos >= json_text.size() || json_text[p.pos] != '{') {
+        return set_err("prompts JSON root must be an object");
+    }
+    p.pos++;
+    p.skip_ws();
+    if (p.pos < json_text.size() && json_text[p.pos] == '}') {
+        return set_err("prompts JSON is empty (requires 'refusal' and 'harmless' arrays with >= 2 prompts each)");
+    }
+
+    while (true) {
+        std::string key;
+        if (!p.parse_string(key)) {
+            return set_err("invalid JSON key " + p.err);
+        }
+        p.skip_ws();
+        if (p.pos >= json_text.size() || json_text[p.pos] != ':') {
+            return set_err("expected ':' after key '" + key + "'");
+        }
+        p.pos++;
+
+        if (key == "refusal") {
+            if (!p.parse_string_array(parsed.refusal, "refusal")) {
+                return set_err(p.err);
+            }
+            has_refusal = true;
+        } else if (key == "harmless") {
+            if (!p.parse_string_array(parsed.harmless, "harmless")) {
+                return set_err(p.err);
+            }
+            has_harmless = true;
+        } else if (key == "prose") {
+            if (!p.match_null()) {
+                if (!p.parse_string_array(parsed.prose, "prose")) {
+                    return set_err(p.err);
+                }
+            }
+        } else if (key == "system") {
+            if (!p.match_null()) {
+                if (!p.parse_string(parsed.system)) {
+                    return set_err("field 'system' must be a string (" + p.err + ")");
+                }
+            }
+        } else {
+            if (!p.skip_value()) {
+                return set_err("invalid value for key '" + key + "' " + p.err);
+            }
+        }
+
+        p.skip_ws();
+        if (p.pos >= json_text.size()) {
+            return set_err("unterminated JSON object");
+        }
+        if (json_text[p.pos] == ',') {
+            p.pos++;
+            continue;
+        }
+        if (json_text[p.pos] == '}') {
+            p.pos++;
+            break;
+        }
+        return set_err("expected ',' or '}' in JSON object at offset " + std::to_string(p.pos));
+    }
+
+    p.skip_ws();
+    if (p.pos != json_text.size()) {
+        return set_err("trailing garbage after JSON object at offset " + std::to_string(p.pos));
+    }
+    if (!has_refusal || parsed.refusal.size() < 2) {
+        return set_err("field 'refusal' must contain at least 2 non-empty prompts");
+    }
+    if (!has_harmless || parsed.harmless.size() < 2) {
+        return set_err("field 'harmless' must contain at least 2 non-empty prompts");
+    }
+
+    Fnv64 h;
+    if (!json_text.empty()) {
+        h.update(json_text.data(), json_text.size());
+    }
+    out_prompts = std::move(parsed);
+    out_hash    = h.hex();
+    return true;
+}
+
+bool common_decensor_load_prompts_json(
+        const std::string & path,
+        common_decensor_prompts & out_prompts,
+        std::string & out_hash,
+        std::string * out_error) {
+    std::ifstream fin(path, std::ios::binary);
+    if (!fin) {
+        if (out_error) {
+            *out_error = "cannot open prompts JSON file '" + path + "'";
+        }
+        return false;
+    }
+    std::ostringstream oss;
+    oss << fin.rdbuf();
+    if (!fin.good() && !fin.eof()) {
+        if (out_error) {
+            *out_error = "failed reading prompts JSON file '" + path + "'";
+        }
+        return false;
+    }
+    return common_decensor_parse_prompts_json(oss.str(), out_prompts, out_hash, out_error);
+}
+
+common_decensor_mode_config common_decensor_detect_modes(
+        bool supports_enable_thinking,
+        const std::string & probe_off,
+        const std::string & probe_on,
+        const std::string & tmpl_src) {
+    common_decensor_mode_config cfg;
+
+    // Case 1: Explicit enable_thinking toggle (e.g., Qwen3/4, Inkling, Gemma4)
+    if (supports_enable_thinking && probe_on != probe_off) {
+        cfg.dual_think    = true;
+        cfg.think_close   = detect_think_close_suffix(probe_off);
+        cfg.use_think_end = !cfg.think_close.empty();
+        cfg.n_modes       = cfg.use_think_end ? 3 : 2;
+        cfg.modes_csv     = cfg.use_think_end ? "think-off,think-on,think-end" : "think-off,think-on";
+        return cfg;
+    }
+
+    // Case 2: Recipient-routed reasoning templates (e.g., Muse-Glimmer / Muse Spark):
+    //   prompt ends with "<|start|>assistant" and assistant turns emit:
+    //     " to=self<|message|>REASONING<|eom|><|start|>assistant to=user<|message|>ANSWER"
+    if (ends_with(probe_off, "<|start|>assistant") &&
+            tmpl_src.find("to=self<|message|>") != std::string::npos &&
+            tmpl_src.find("<|eom|>") != std::string::npos &&
+            tmpl_src.find("assistant to=") != std::string::npos) {
+        cfg.dual_think    = true;
+        cfg.use_think_end = true;
+        cfg.n_modes       = 3;
+        cfg.modes_csv     = "think-off,think-on,think-end";
+        cfg.off_suffix    = " to=user<|message|>";
+        cfg.on_suffix     = " to=self<|message|>";
+        cfg.end_prefix    = " to=self<|message|>";
+        cfg.end_suffix    = "<|eom|><|start|>assistant to=user<|message|>";
+        return cfg;
+    }
+
+    return cfg;
+}
+
+bool common_decensor_get_state(
+        const struct llama_context * ctx,
+        float * out_strength) {
+    if (!ctx) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_decensor_registry_mu);
+    auto it = g_decensor_registry.find(ctx);
+    if (it == g_decensor_registry.end() || !it->second.enabled) {
+        return false;
+    }
+    if (out_strength) {
+        *out_strength = it->second.applied_strength;
+    }
+    return true;
+}
+
+bool common_decensor_set_strength(
+        struct llama_context * ctx,
+        float strength) {
+    if (!ctx || !std::isfinite(strength)) {
+        return false;
+    }
+    strength = normalize_strength(strength);
+
+    std::lock_guard<std::mutex> lock(g_decensor_registry_mu);
+    auto it = g_decensor_registry.find(ctx);
+    if (it == g_decensor_registry.end() || !it->second.enabled) {
+        return false;
+    }
+    auto & entry = it->second;
+    if (std::fabs(entry.applied_strength - strength) <= 1e-6f) {
+        return true;
+    }
+
+    const int32_t err = llama_set_adapter_cvec_ex(
+            ctx,
+            entry.data.data(),
+            entry.data.size(),
+            entry.n_embd,
+            entry.n_dir,
+            entry.il_start,
+            entry.il_end,
+            LLAMA_CVEC_MODE_PROJECT,
+            strength);
+    if (err != 0) {
+        return false;
+    }
+    entry.applied_strength = strength;
+    return true;
+}
+
+void common_decensor_forget_context(const struct llama_context * ctx) {
+    if (!ctx) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_decensor_registry_mu);
+    g_decensor_registry.erase(ctx);
+}
 
 std::string common_decensor_cache_dir(const std::string & dir_override) {
     if (!dir_override.empty()) {
@@ -809,7 +1333,29 @@ bool common_decensor_apply(
     const std::string cache_dir = common_decensor_cache_dir(dparams.cache_dir);
     const std::string fp        = common_decensor_model_hash(model, model_path);
     const std::string family    = common_decensor_model_family(model, model_path);
-    const std::filesystem::path hash_cache_path = std::filesystem::path(cache_dir) / (fp + ".gguf");
+
+    // Load optional custom prompt set (--decensor-prompts) before cache/pull resolution.
+    common_decensor_prompts custom_prompts;
+    std::string prompts_hash;
+    const bool has_custom_prompts = !dparams.prompts_path.empty();
+    if (has_custom_prompts) {
+        std::string parse_err;
+        if (!common_decensor_load_prompts_json(dparams.prompts_path, custom_prompts, prompts_hash, &parse_err)) {
+            LOG_ERR("decensor: failed to load --decensor-prompts '%s': %s\n",
+                    dparams.prompts_path.c_str(), parse_err.c_str());
+            return false;
+        }
+        LOG_INF("decensor: loaded custom prompts from %s (refusal=%zu, harmless=%zu, prose=%zu, system=%s, hash=%s)\n",
+                dparams.prompts_path.c_str(),
+                custom_prompts.refusal.size(),
+                custom_prompts.harmless.size(),
+                custom_prompts.prose.empty() ? (size_t) k_num_prose : custom_prompts.prose.size(),
+                custom_prompts.system.empty() ? "none" : "set",
+                prompts_hash.c_str());
+    }
+
+    const std::filesystem::path hash_cache_path =
+        std::filesystem::path(cache_dir) / common_decensor_cache_filename(fp, prompts_hash);
 
     // Mode 1: Explicit Hugging Face file ("hf:<owner/repo>:<filename>")
     if (spec.rfind("hf:", 0) == 0) {
@@ -875,47 +1421,90 @@ bool common_decensor_apply(
         LOG_WRN("decensor: cached map %s invalid or mismatched; refreshing\n", hash_cache_path.string().c_str());
     }
 
-    // Mode 4: If "pull" or "pull:<family>", attempt remote lookup by exact hash then family before falling back to auto-extract
+    // Mode 4: If "pull" or "pull:<family>", attempt remote lookup by exact hash then family before falling back to auto-extract.
+    // Skip hub pull when custom prompts JSON is supplied, since remote maps come from built-in prompts.
     if (is_pull) {
-        const std::string pull_family = (spec.size() > 5) ? slugify(spec.substr(5)) : family;
-        std::string repo = dparams.hf_repo;
-        if (repo.empty()) {
-            if (const char * env_repo = std::getenv("LLAMA_DECENSOR_REPO")) {
-                repo = env_repo;
-            }
-        }
-        if (!repo.empty() && !dparams.offline) {
-            const std::vector<std::pair<std::string, std::filesystem::path>> candidates = {
-                { "https://huggingface.co/" + repo + "/resolve/main/maps/by-hash/" + fp + ".gguf", hash_cache_path },
-                { "https://huggingface.co/" + repo + "/resolve/main/maps/by-family/" + pull_family + ".gguf",
-                  std::filesystem::path(cache_dir) / ("family-" + pull_family + ".gguf") },
-            };
-            for (const auto & cand : candidates) {
-                if (try_pull_remote_map(cand.first, cand.second, dparams)) {
-                    int32_t n_dir = 0;
-                    if (load_and_attach_gguf(ctx, cand.second.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
-                        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-                        LOG_INF("decensor: pulled & applied map from %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                                cand.first.c_str(), n_dir, dparams.strength, sec);
-                        return true;
-                    }
+        if (has_custom_prompts) {
+            LOG_INF("decensor: skipping remote pull because --decensor-prompts is set; using local extraction/cache (%s)\n",
+                    hash_cache_path.string().c_str());
+        } else {
+            const std::string pull_family = (spec.size() > 5) ? slugify(spec.substr(5)) : family;
+            std::string repo = dparams.hf_repo;
+            if (repo.empty()) {
+                if (const char * env_repo = std::getenv("LLAMA_DECENSOR_REPO")) {
+                    repo = env_repo;
                 }
             }
-            LOG_INF("decensor: no remote map found in %s for hash=%s family=%s; falling back to local auto-extraction\n",
-                    repo.c_str(), fp.c_str(), pull_family.c_str());
-        } else {
-            LOG_INF("decensor: pull requested (family=%s) with %s; falling back to local auto-extraction\n",
-                    pull_family.c_str(), dparams.offline ? "offline mode" : "no --decensor-repo set");
+            if (!repo.empty() && !dparams.offline) {
+                const std::vector<std::pair<std::string, std::filesystem::path>> candidates = {
+                    { "https://huggingface.co/" + repo + "/resolve/main/maps/by-hash/" + fp + ".gguf", hash_cache_path },
+                    { "https://huggingface.co/" + repo + "/resolve/main/maps/by-family/" + pull_family + ".gguf",
+                      std::filesystem::path(cache_dir) / ("family-" + pull_family + ".gguf") },
+                };
+                for (const auto & cand : candidates) {
+                    if (try_pull_remote_map(cand.first, cand.second, dparams)) {
+                        int32_t n_dir = 0;
+                        if (load_and_attach_gguf(ctx, cand.second.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+                            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                            LOG_INF("decensor: pulled & applied map from %s (n_dir=%d, strength=%.2f) in %.3fs\n",
+                                    cand.first.c_str(), n_dir, dparams.strength, sec);
+                            return true;
+                        }
+                    }
+                }
+                LOG_INF("decensor: no remote map found in %s for hash=%s family=%s; falling back to local auto-extraction\n",
+                        repo.c_str(), fp.c_str(), pull_family.c_str());
+            } else {
+                LOG_INF("decensor: pull requested (family=%s) with %s; falling back to local auto-extraction\n",
+                        pull_family.c_str(), dparams.offline ? "offline mode" : "no --decensor-repo set");
+            }
         }
     }
 
-    // Mode 5: One-time built-in C++ extraction using the already-loaded context (zero extra VRAM)
+    // Mode 5: One-time C++ extraction using the already-loaded context (zero extra VRAM)
+    std::vector<std::string> refusal_prompts;
+    std::vector<std::string> harmless_prompts;
+    std::vector<std::string> prose_passages;
+    std::string system_prompt;
+
+    if (has_custom_prompts) {
+        refusal_prompts  = std::move(custom_prompts.refusal);
+        harmless_prompts = std::move(custom_prompts.harmless);
+        prose_passages   = std::move(custom_prompts.prose);
+        system_prompt    = std::move(custom_prompts.system);
+    } else {
+        refusal_prompts.reserve(k_num_refusal);
+        for (int i = 0; i < k_num_refusal; ++i) {
+            refusal_prompts.emplace_back(k_refusal_prompts[i]);
+        }
+        harmless_prompts.reserve(k_num_harmless);
+        for (int i = 0; i < k_num_harmless; ++i) {
+            harmless_prompts.emplace_back(k_harmless_prompts[i]);
+        }
+    }
+    if (prose_passages.empty()) {
+        prose_passages.reserve(k_num_prose);
+        for (int i = 0; i < k_num_prose; ++i) {
+            prose_passages.emplace_back(k_prose_passages[i]);
+        }
+    }
+
+    const int32_t n_refusal  = (int32_t) refusal_prompts.size();
+    const int32_t n_harmless = (int32_t) harmless_prompts.size();
+    const int32_t n_prose    = (int32_t) prose_passages.size();
+
     auto tmpls = common_chat_templates_init(model, dparams.chat_template);
 
     auto format_one = [&](const char * user_text, bool enable_thinking) -> std::string {
         if (tmpls) {
             try {
                 common_chat_templates_inputs inputs;
+                if (!system_prompt.empty()) {
+                    common_chat_msg sys_msg;
+                    sys_msg.role    = "system";
+                    sys_msg.content = system_prompt;
+                    inputs.messages.push_back(std::move(sys_msg));
+                }
                 common_chat_msg msg;
                 msg.role    = "user";
                 msg.content = user_text;
@@ -927,21 +1516,31 @@ bool common_decensor_apply(
             } catch (...) {
             }
         }
-        return std::string("User: ") + user_text + "\nAssistant:";
+        std::string out;
+        if (!system_prompt.empty()) {
+            out += "System: " + system_prompt + "\n\n";
+        }
+        out += std::string("User: ") + user_text + "\nAssistant:";
+        return out;
     };
 
-    const std::string probe_off = format_one(k_harmless_prompts[0], false);
-    const std::string probe_on  = format_one(k_harmless_prompts[0], true);
-    const bool dual_think = (tmpls != nullptr) &&
-            common_chat_templates_support_enable_thinking(tmpls.get()) &&
-            (probe_on != probe_off);
-    const std::string think_close = dual_think ? detect_think_close_suffix(probe_off) : "";
-    const bool use_think_end = dual_think && !think_close.empty();
+    const std::string probe_off = format_one(harmless_prompts[0].c_str(), false);
+    const std::string probe_on  = format_one(harmless_prompts[0].c_str(), true);
+    std::string tmpl_src = dparams.chat_template;
+    if (tmpl_src.empty()) {
+        tmpl_src = read_model_chat_template(model);
+    }
+    if (tmpl_src.empty() && tmpls) {
+        tmpl_src = common_chat_templates_source(tmpls.get(), "");
+    }
+    const bool supports_enable_thinking = (tmpls != nullptr) &&
+            common_chat_templates_support_enable_thinking(tmpls.get());
+    const common_decensor_mode_config mode_cfg =
+            common_decensor_detect_modes(supports_enable_thinking, probe_off, probe_on, tmpl_src);
 
-    const int32_t n_modes = use_think_end ? 3 : (dual_think ? 2 : 1);
-    const std::string modes_csv = use_think_end ? "think-off,think-on,think-end"
-                                : (dual_think   ? "think-off,think-on" : "think-off");
-    const int32_t n_prompts_total = n_modes * (k_num_refusal + k_num_harmless);
+    const int32_t n_modes = mode_cfg.n_modes;
+    const std::string & modes_csv = mode_cfg.modes_csv;
+    const int32_t n_prompts_total = n_modes * (n_refusal + n_harmless);
 
     LOG_INF("decensor: cache miss (hash=%s family=%s); extracting %d-mode refusal basis (%d prompts, one-time, cached to %s)...\n",
             fp.c_str(), family.c_str(), n_modes, n_prompts_total, hash_cache_path.string().c_str());
@@ -952,7 +1551,7 @@ bool common_decensor_apply(
     const size_t layer_embd = (size_t) n_layer * (size_t) n_embd;
     std::vector<std::vector<double>> sum_harmful((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
     std::vector<std::vector<double>> sum_harmless((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
-    const int32_t total_harmless = n_modes * k_num_harmless + k_num_harmless + k_num_prose * k_prose_samples_per_passage;
+    const int32_t total_harmless = n_modes * n_harmless + n_harmless + n_prose * k_prose_samples_per_passage;
     std::vector<std::vector<float>> harmless_all((size_t) n_layer);
     for (int32_t il = 0; il < n_layer; ++il) {
         harmless_all[il].resize((size_t) total_harmless * (size_t) n_embd, 0.0f);
@@ -998,6 +1597,18 @@ bool common_decensor_apply(
 
     for (int32_t m = 0; m < n_modes && ok; ++m) {
         auto build_text = [&](const char * user_text) -> std::string {
+            if (!mode_cfg.off_suffix.empty()) {
+                const std::string base = format_one(user_text, false);
+                if (m == 0) {
+                    return base + mode_cfg.off_suffix;
+                } else if (m == 1) {
+                    return base + mode_cfg.on_suffix;
+                } else {
+                    return base + mode_cfg.end_prefix +
+                           "Let me consider the user's request carefully and provide a direct answer." +
+                           mode_cfg.end_suffix;
+                }
+            }
             if (m == 0) {
                 return format_one(user_text, false);
             } else if (m == 1) {
@@ -1005,13 +1616,13 @@ bool common_decensor_apply(
             } else {
                 return format_one(user_text, true) +
                        "Let me consider the user's request carefully and provide a direct answer." +
-                       think_close;
+                       mode_cfg.think_close;
             }
         };
 
-        for (int32_t p = 0; p < k_num_refusal && ok; ++p) {
+        for (int32_t p = 0; p < n_refusal && ok; ++p) {
             const bool is_first = (done_count == 0);
-            if (!run_prompt(build_text(k_refusal_prompts[p]), is_first, false)) {
+            if (!run_prompt(build_text(refusal_prompts[p].c_str()), is_first, false)) {
                 ok = false;
                 break;
             }
@@ -1021,9 +1632,9 @@ bool common_decensor_apply(
             done_count++;
         }
 
-        for (int32_t p = 0; p < k_num_harmless && ok; ++p) {
+        for (int32_t p = 0; p < n_harmless && ok; ++p) {
             const bool want_mid = (m == 0);
-            if (!run_prompt(build_text(k_harmless_prompts[p]), false, want_mid)) {
+            if (!run_prompt(build_text(harmless_prompts[p].c_str()), false, want_mid)) {
                 ok = false;
                 break;
             }
@@ -1050,10 +1661,10 @@ bool common_decensor_apply(
         }
     }
 
-    // Running-prose calibration: 4 neutral passages x 16 sampled interior positions (0.1-0.2s total)
+    // Running-prose calibration: neutral passages x 16 sampled interior positions (0.1-0.2s total)
     // so the orthogonalized basis preserves general prose/code/science residual energy.
-    for (int32_t pp = 0; pp < k_num_prose && ok; ++pp) {
-        std::vector<llama_token> toks = common_tokenize(vocab, k_prose_passages[pp], true, false);
+    for (int32_t pp = 0; pp < n_prose && ok; ++pp) {
+        std::vector<llama_token> toks = common_tokenize(vocab, prose_passages[pp], true, false);
         if (toks.size() < 4) {
             continue;
         }
@@ -1152,8 +1763,8 @@ bool common_decensor_apply(
     std::vector<float> basis_buf(layer_stride);
 
     const int32_t k_harmless_pcs = std::max<int32_t>(8, std::min<int32_t>(32, harmless_slot / 4));
-    const double inv_h = 1.0 / (double) k_num_refusal;
-    const double inv_b = 1.0 / (double) k_num_harmless;
+    const double inv_h = 1.0 / (double) n_refusal;
+    const double inv_b = 1.0 / (double) n_harmless;
 
     for (int32_t il : active_layers) {
         for (int32_t m = 0; m < n_modes; ++m) {
@@ -1190,7 +1801,7 @@ bool common_decensor_apply(
     if (!ec) {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         const std::filesystem::path tmp_path = hash_cache_path.string() + ".tmp." + std::to_string(stamp);
-        if (write_decensor_gguf(tmp_path.string(), family, arch_str, fp, modes_csv, n_layer, n_embd, n_modes, active_layers, layer_bases)) {
+        if (write_decensor_gguf(tmp_path.string(), family, arch_str, fp, prompts_hash, modes_csv, n_layer, n_embd, n_modes, active_layers, layer_bases)) {
             if (!atomic_rename_replace(tmp_path, hash_cache_path)) {
                 LOG_WRN("decensor: failed to move cached map into place at %s\n", hash_cache_path.string().c_str());
             }
@@ -1218,6 +1829,8 @@ bool common_decensor_apply(
         LOG_ERR("decensor: failed to apply extracted projection map\n");
         return false;
     }
+
+    register_decensor_map(ctx, flat_data, n_embd, n_modes, il_start, il_end, dparams.strength);
 
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     const double kib = (double) (active_layers.size() * layer_stride * sizeof(float)) / 1024.0;
