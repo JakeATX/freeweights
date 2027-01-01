@@ -1,5 +1,5 @@
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6b..eb890a8 100644
+index 592758d..70f5912 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -59,6 +59,8 @@ add_library(${TARGET}
@@ -12,10 +12,10 @@ index c454f6b..eb890a8 100644
      chat-auto-parser-generator.cpp
      chat-auto-parser-helpers.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 09650bf..eb437f6 100644
+index 8399966..e902db1 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -874,8 +874,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+@@ -935,8 +935,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                  }
  
                  // arg with single value
@@ -31,7 +31,7 @@ index 09650bf..eb437f6 100644
                  if (opt.handler_int) {
                      opt.handler_int(params, std::stoi(val));
                      continue;
-@@ -1263,8 +1268,12 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
+@@ -1324,8 +1329,12 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
          }
          if (opt.value_hint != nullptr) {
              // arg with single value
@@ -46,7 +46,7 @@ index 09650bf..eb437f6 100644
          }
          if (opt.value_hint_2 != nullptr) {
              // TODO: support arg with 2 values
-@@ -3015,6 +3024,57 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3172,6 +3181,64 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.control_vector_layer_end = std::stoi(end);
          }
      ));
@@ -101,6 +101,13 @@ index 09650bf..eb437f6 100644
 +            params.decensor_strength = std::stof(value);
 +        }
 +    ));
++    add_opt(common_arg(
++        {"--decensor-prompts"}, "FILE",
++        "JSON file with custom calibration prompts (refusal, harmless, optional prose & system) for --decensor; skips remote pull and caches by prompt hash",
++        [](common_params & params, const std::string & value) {
++            params.decensor_prompts = value;
++        }
++    ).set_env("LLAMA_DECENSOR_PROMPTS"));
      add_opt(common_arg(
          {"-a", "--alias"}, "STRING",
          "set model name aliases, comma-separated (to be used by API)",
@@ -117,7 +124,7 @@ index 21c0924..806a72e 100644
      std::string help;
      bool is_sampling = false; // is current arg a sampling param?
 diff --git a/common/common.cpp b/common/common.cpp
-index 89361c9..c3c49df 100644
+index 80a6e0f..370a87f 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -4,6 +4,7 @@
@@ -128,7 +135,7 @@ index 89361c9..c3c49df 100644
  
  #include "../src/llama-ext.h"
  
-@@ -1466,21 +1467,42 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -2135,21 +2136,43 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
          if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
          if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
  
@@ -163,6 +170,7 @@ index 89361c9..c3c49df 100644
 +        dp.hf_repo       = params.decensor_repo;
 +        dp.hf_token      = params.hf_token;
 +        dp.chat_template = params.chat_template;
++        dp.prompts_path  = params.decensor_prompts;
 +        dp.strength      = params.decensor_strength;
 +        dp.layer_start   = params.control_vector_layer_start;
 +        dp.layer_end     = params.control_vector_layer_end;
@@ -174,7 +182,7 @@ index 89361c9..c3c49df 100644
      }
  
      if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
-@@ -2005,8 +2027,11 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
+@@ -2678,8 +2701,11 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
  // Control vector utils
  //
  
@@ -188,7 +196,7 @@ index 89361c9..c3c49df 100644
  
      ggml_context * ctx = nullptr;
      struct gguf_init_params meta_gguf_params = {
-@@ -2024,6 +2049,16 @@ static common_control_vector_data common_control_vector_load_one(const common_co
+@@ -2697,6 +2723,16 @@ static common_control_vector_data common_control_vector_load_one(const common_co
          COM_WRN("no direction tensors found in %s\n", load_info.fname.c_str());
      }
  
@@ -205,7 +213,7 @@ index 89361c9..c3c49df 100644
      for (int i = 0; i < n_tensors; i++) {
          std::string name = gguf_get_tensor_name(ctx_gguf, i);
  
-@@ -2058,29 +2093,52 @@ static common_control_vector_data common_control_vector_load_one(const common_co
+@@ -2731,29 +2767,52 @@ static common_control_vector_data common_control_vector_load_one(const common_co
              result.n_embd = -1;
              break;
          }
@@ -268,7 +276,7 @@ index 89361c9..c3c49df 100644
      }
  
      if (result.n_embd == -1) {
-@@ -2094,11 +2152,15 @@ static common_control_vector_data common_control_vector_load_one(const common_co
+@@ -2767,11 +2826,15 @@ static common_control_vector_data common_control_vector_load_one(const common_co
      return result;
  }
  
@@ -287,7 +295,7 @@ index 89361c9..c3c49df 100644
  
          if (cur.n_embd == -1) {
              result.n_embd = -1;
-@@ -2112,11 +2174,36 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
+@@ -2785,11 +2848,36 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
  
          if (result.n_embd == -1) {
              result = std::move(cur);
@@ -326,10 +334,10 @@ index 89361c9..c3c49df 100644
      }
  
 diff --git a/common/common.h b/common/common.h
-index 1c2b692..9f66b9f 100644
+index 274c3a8..7329adf 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -568,6 +568,11 @@ struct common_params {
+@@ -574,6 +574,12 @@ struct common_params {
      int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
      int32_t control_vector_layer_start = -1; // layer range for control vector
      int32_t control_vector_layer_end   = -1; // layer range for control vector
@@ -337,11 +345,12 @@ index 1c2b692..9f66b9f 100644
 +    std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
 +    std::string decensor_dir;                   // optional cache directory override for --decensor
 +    std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
++    std::string decensor_prompts;               // optional JSON prompt set file for --decensor-prompts
 +    float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
      bool    offline                    = false;
  
      int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
-@@ -1265,8 +1270,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
+@@ -1318,8 +1324,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
  
  struct common_control_vector_data {
      int n_embd;
@@ -353,7 +362,7 @@ index 1c2b692..9f66b9f 100644
      std::vector<float> data;
  };
  
-@@ -1276,10 +1283,15 @@ struct common_control_vector_load_info {
+@@ -1329,10 +1337,15 @@ struct common_control_vector_load_info {
      std::string fname;
  };
  
@@ -373,10 +382,10 @@ index 1c2b692..9f66b9f 100644
  //
  // Split utils
 diff --git a/include/llama.h b/include/llama.h
-index b4a6ee6..2898e80 100644
+index 8b2afec..71fc834 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -766,6 +766,13 @@ extern "C" {
+@@ -782,6 +782,13 @@ extern "C" {
      // to an n_embd x n_layers buffer starting from layer 1.
      // il_start and il_end are the layer range the vector should apply to (both inclusive)
      // See llama_control_vector_load in common to load a control vector.
@@ -390,7 +399,7 @@ index b4a6ee6..2898e80 100644
      LLAMA_API int32_t llama_set_adapter_cvec(
              struct llama_context * ctx,
                       const float * data,
-@@ -774,6 +781,29 @@ extern "C" {
+@@ -790,6 +797,29 @@ extern "C" {
                           int32_t   il_start,
                           int32_t   il_end);
  
@@ -421,7 +430,7 @@ index b4a6ee6..2898e80 100644
      // Memory
      //
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
-index 824601e..7c3addd 100644
+index 34651d6..3708334 100644
 --- a/src/llama-adapter.cpp
 +++ b/src/llama-adapter.cpp
 @@ -4,6 +4,8 @@
@@ -826,10 +835,10 @@ index f0b1e50..f4118e7 100644
  
  using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 15d644e..61beb21 100644
+index 4517369..4858a56 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1813,15 +1813,34 @@ bool llama_context::set_adapter_cvec(
+@@ -2376,15 +2376,34 @@ bool llama_context::set_adapter_cvec(
                  int32_t   n_embd,
                  int32_t   il_start,
                  int32_t   il_end) {
@@ -864,9 +873,9 @@ index 15d644e..61beb21 100644
 +}
 +
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-     if (mctx && !mctx->apply()) {
-         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-@@ -2943,6 +2962,10 @@ uint32_t llama_context::graph_max_nodes() const {
+     gf_res_last = nullptr;
+ 
+@@ -3834,6 +3853,10 @@ uint32_t llama_context::graph_max_nodes() const {
          res += lora->get_n_nodes();
      }
  
@@ -877,16 +886,16 @@ index 15d644e..61beb21 100644
      // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
      // which the per-tensor estimates above do not cover for models with few tensors per layer
      if (cparams.moe_cache_size > 0) {
-@@ -3131,6 +3154,8 @@ llm_graph_params llama_context::graph_params(
-         /*.n_outputs   =*/ n_outputs,
-         /*.cb          =*/ graph_get_cb(),
+@@ -4115,6 +4138,8 @@ llm_graph_params llama_context::graph_params(
+         /*.cb          =*/ std::move(cb),
          /*.res         =*/ res,
+         /*.is_reserve  =*/ false,
 +        /*.cvec_version =*/ cvec ? cvec->get_version() : 0,
 +        /*.has_cb_eval  =*/ cparams.cb_eval != nullptr,
      };
  }
  
-@@ -4922,6 +4947,30 @@ int32_t llama_set_adapter_cvec(
+@@ -5987,6 +6012,30 @@ int32_t llama_set_adapter_cvec(
      return res ? 0 : -1;
  }
  
@@ -918,10 +927,10 @@ index 15d644e..61beb21 100644
  // memory
  //
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe..b54cdbb 100644
+index 1937768..05325e8 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -151,6 +151,18 @@ struct llama_context {
+@@ -157,6 +157,18 @@ struct llama_context {
                  int32_t   il_start,
                  int32_t   il_end);
  
@@ -941,12 +950,12 @@ index e7ababe..b54cdbb 100644
      // if memory_context is provided, it will be applied first to the context's memory
      // ret contains the status of the graph computation
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 4406399..18707ea 100644
+index 78dd51b..dc6ded1 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -921,6 +921,9 @@ struct llm_graph_params {
+@@ -942,6 +942,9 @@ struct llm_graph_params {
  
-     llm_graph_result * res;
+     bool is_reserve = false;
  
 +    uint64_t cvec_version = 0;
 +    bool has_cb_eval = false;
@@ -954,7 +963,7 @@ index 4406399..18707ea 100644
      // return true if the "other" params would result in a graph with the same topology as with the current params
      //   having the same topology allows us to reuse the graph in some cases
      bool allow_reuse(const llm_graph_params & other) const {
-@@ -997,6 +1000,8 @@ struct llm_graph_params {
+@@ -1019,6 +1022,8 @@ struct llm_graph_params {
              model == other.model &&
              gtype == other.gtype &&
              cvec  == other.cvec  &&
@@ -964,10 +973,10 @@ index 4406399..18707ea 100644
              cross == other.cross;
      }
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 034a53b..2b17770 100644
+index 7173384..874ed00 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -436,6 +436,9 @@ if (TARGET cpp-httplib)
+@@ -449,6 +449,9 @@ if (TARGET cpp-httplib)
      endif()
  endif()
  
@@ -977,3 +986,547 @@ index 034a53b..2b17770 100644
  # dummy executable - not installed
  get_filename_component(TEST_TARGET test-c.c NAME_WE)
  add_executable(${TEST_TARGET} test-c.c)
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 0181946..c0897f9 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -353,6 +353,12 @@ bool are_lora_equal(
+     return true;
+ }
+ 
++bool are_decensor_equal(float s1, float s2) {
++    if (s1 == 0.0f) s1 = 0.0f;
++    if (s2 == 0.0f) s2 = 0.0f;
++    return std::fabs(s1 - s2) <= 1e-6f;
++}
++
+ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras) {
+     std::vector<size_t> enabled_ids;
+     for (size_t i = 0; i < loras.size(); ++i) {
+@@ -1706,6 +1712,29 @@ json oaicompat_chat_params_parse(
+         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+     }
+ 
++    // parse optional "decensor_strength" kwarg for per-request runtime decensoring override
++    if (inputs.chat_template_kwargs.count("decensor_strength")) {
++        const std::string raw = inputs.chat_template_kwargs.at("decensor_strength");
++        inputs.chat_template_kwargs.erase("decensor_strength");
++        json val;
++        try {
++            val = json::parse(raw);
++        } catch (...) {
++            throw std::invalid_argument("invalid value for \"decensor_strength\" (expected finite number)");
++        }
++        if (val.is_null()) {
++            // null falls back to --decensor-strength
++        } else if (!val.is_number() || val.is_boolean()) {
++            throw std::invalid_argument("invalid value for \"decensor_strength\" (expected finite number)");
++        } else {
++            const float s = val.get<float>();
++            if (!std::isfinite(s)) {
++                throw std::invalid_argument("invalid value for \"decensor_strength\" (expected finite number)");
++            }
++            llama_params["decensor_strength"] = (s == 0.0f) ? 0.0f : s;
++        }
++    }
++
+     // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+     if (body.contains("reasoning_effort")) {
+         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index db012dc..1b2e288 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -158,6 +158,8 @@ bool are_lora_equal(
+ // get the ids of all enabled loras
+ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras);
+ 
++bool are_decensor_equal(float s1, float s2);
++
+ //
+ // server_tokens
+ //
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 02467d7..f741d66 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "build-info.h"
+ #include "common.h"
++#include "decensor.h"
+ #include "fit.h"
+ #include "llama.h"
+ #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+@@ -469,8 +470,8 @@ struct server_slot {
+         return true;
+     }
+ 
+-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
++    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, float decensor_strength_new) {
++        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, decensor_strength_new);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+         }
+@@ -490,6 +491,7 @@ struct server_slot {
+ 
+     std::vector<common_adapter_lora_info> lora;
+     int32_t alora_invocation_start = -1;
++    float decensor_strength = 0.0f;
+ 
+     // sampling
+     json json_schema;
+@@ -674,7 +676,8 @@ struct server_slot {
+ 
+         return task->type == other_slot.task->type
+             && inp_embd.size() == other_slot.inp_embd.size()
+-            && are_lora_equal(lora, other_slot.lora);
++            && are_lora_equal(lora, other_slot.lora)
++            && are_decensor_equal(decensor_strength, other_slot.decensor_strength);
+     }
+ 
+     // returns -1 if the generation is limitless
+@@ -1240,6 +1243,9 @@ private:
+     std::set<std::string> model_aliases; // additional names for the model
+     std::set<std::string> model_tags;    // informational tags
+ 
++    bool  decensor_enabled          = false;
++    float decensor_strength_applied = 0.0f;
++
+     bool sleeping = false;
+ 
+     int64_t t_last_load_progress_ms = 0;
+@@ -1268,6 +1274,10 @@ private:
+         ctx_dft   = nullptr;
+         model_dft = nullptr;
+ 
++        common_decensor_forget_context(ctx_tgt);
++        decensor_enabled          = false;
++        decensor_strength_applied = 0.0f;
++
+         llama_init.reset();
+ 
+         ctx_tgt = nullptr;
+@@ -1456,6 +1466,11 @@ private:
+             return false;
+         }
+ 
++        decensor_enabled = common_decensor_get_state(ctx_tgt, &decensor_strength_applied);
++        if (!decensor_enabled) {
++            decensor_strength_applied = 0.0f;
++        }
++
+         vocab = llama_model_get_vocab(model_tgt);
+ 
+         is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
+@@ -1809,7 +1824,8 @@ private:
+                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
+                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+-                prompt_cache->disk->lora       = params_base.lora_adapters;
++                prompt_cache->disk->lora              = params_base.lora_adapters;
++                prompt_cache->disk->decensor_strength = decensor_enabled ? decensor_strength_applied : 0.0f;
+             }
+         } else {
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+@@ -2034,8 +2050,9 @@ private:
+             return {};
+         }
+ 
+-        // the state is only valid for the same adapters, see launch_slot_with_task()
++        // the state is only valid for the same adapters and decensor strength, see launch_slot_with_task()
+         const auto task_loras = get_task_lora(task);
++        const float task_decensor = get_task_decensor_strength(task);
+         if (lora_all_alora(task_loras)) {
+             return {};
+         }
+@@ -2046,14 +2063,16 @@ private:
+             infos[i].can_donate = other.is_processing()
+                 && other.task->type == task.type
+                 && can_share_task(*other.task)
+-                && are_lora_equal(other.lora, task_loras);
++                && are_lora_equal(other.lora, task_loras)
++                && are_decensor_equal(other.decensor_strength, task_decensor);
+ 
+             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
+             infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
+         }
+ 
+-        // the cached tokens are kept only if the adapters do not change
+-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
++        // the cached tokens are kept only if the adapters and decensor strength do not change
++        const int32_t n_have = (are_lora_equal(slot.lora, task_loras) && are_decensor_equal(slot.decensor_strength, task_decensor))
++            ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+ 
+         return slot_sched.select_donor(infos, task, slot.id, n_have);
+     }
+@@ -2076,7 +2095,7 @@ private:
+             const bool is_pending = same_task &&
+                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
+ 
+-            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
++            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora) && are_decensor_equal(donor.decensor_strength, slot.decensor_strength)
+                 ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
+ 
+             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
+@@ -2139,8 +2158,9 @@ private:
+         slot.prompt_save(*prompt_cache);
+ 
+         const auto lora = get_task_lora(task);
++        const float decensor_strength = get_task_decensor_strength(task);
+ 
+-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, decensor_strength)) {
+             slot.prompt_clear();
+ 
+             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+@@ -2150,7 +2170,7 @@ private:
+ 
+                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+ 
+-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, decensor_strength)) {
+                     slot.prompt_clear();
+                 }
+             }
+@@ -2211,8 +2231,18 @@ private:
+         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+     }
+ 
++    // per-request decensor strength if given, otherwise the global config (0 when decensoring is disabled)
++    float get_task_decensor_strength(const server_task & task) const {
++        if (!decensor_enabled) {
++            return 0.0f;
++        }
++        const float s = task.params.decensor_strength.value_or(params_base.decensor_strength);
++        return (s == 0.0f) ? 0.0f : s;
++    }
++
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+         auto task_loras = get_task_lora(task);
++        const float task_decensor = get_task_decensor_strength(task);
+ 
+         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+         if (!are_lora_equal(task_loras, slot.prompt.lora)) {
+@@ -2224,7 +2254,13 @@ private:
+                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
+             }
+         }
++        if (!are_decensor_equal(task_decensor, slot.prompt.decensor_strength)) {
++            SLT_TRC(slot, "clearing cache for decensor strength change: %.3f -> %.3f\n",
++                    slot.prompt.decensor_strength, task_decensor);
++            slot.prompt.clear();
++        }
+         slot.lora = task_loras;
++        slot.decensor_strength = task_decensor;
+ 
+         // if using alora, make sure it's only a single one requested and active
+         size_t alora_invocation_start = task.tokens.size();
+@@ -2275,6 +2311,7 @@ private:
+         }
+ 
+         slot.prompt.lora = slot.lora;
++        slot.prompt.decensor_strength = slot.decensor_strength;
+ 
+         slot.prompt.n_system = -1;
+         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+@@ -3357,7 +3394,7 @@ private:
+ 
+                     const int id_task = task.id;
+ 
+-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
++                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get(), get_task_decensor_strength(task));
+ 
+                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
+ 
+@@ -3967,6 +4004,15 @@ private:
+             // apply lora, only need to do it once per batch
+             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+ 
++            // apply decensor strength in place only when it changes
++            if (decensor_enabled && !are_decensor_equal(decensor_strength_applied, slot_batched->decensor_strength)) {
++                if (common_decensor_set_strength(ctx_tgt, slot_batched->decensor_strength)) {
++                    decensor_strength_applied = slot_batched->decensor_strength;
++                } else {
++                    SRV_WRN("failed to apply per-request decensor_strength %.3f\n", slot_batched->decensor_strength);
++                }
++            }
++
+             // if the lora is temporarily disabled for an alora, re-enable it
+             // for next time
+             if (alora_scale > 0.0f) {
+@@ -5742,6 +5788,9 @@ server_context_meta server_context::get_meta() const {
+         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
+         /* model_size              */ llama_model_size(impl->model_tgt),
+         /* model_ftype             */ ftype_name,
++
++        /* decensor_enabled        */ impl->decensor_enabled,
++        /* decensor_strength       */ impl->decensor_enabled ? impl->params_base.decensor_strength : 0.0f,
+     };
+ }
+ 
+@@ -6190,6 +6239,10 @@ static json get_res_props(const server_context_meta & meta, const common_params
+         { "build_info",                  meta.build_info },
+         { "is_sleeping",                 is_sleeping },
+         { "cors_proxy_enabled",          params.ui_mcp_proxy },
++        { "decensor",                    json {
++            {"enabled",  meta.decensor_enabled},
++            {"strength", meta.decensor_enabled ? meta.decensor_strength : 0.0f},
++        } },
+     };
+ 
+     if (!params.server_connect_code.empty()) {
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 4bd8cf3..6710b56 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -59,6 +59,10 @@ struct server_context_meta {
+     uint64_t model_n_params;
+     uint64_t model_size;
+     std::string model_ftype;
++
++    // decensor state
++    bool  decensor_enabled;
++    float decensor_strength;
+ };
+ 
+ using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e98..df6d63c 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -356,6 +356,24 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+         ->set_hard_limits(-1, INT32_MAX)
+         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));
+ 
++    add((new field_json("decensor_strength"))
++        ->set_desc("Per-request linear projection scale override for --decensor (0 disables projection; defaults to --decensor-strength)")
++        ->set_handler([&](field_eval_context & ctx, const json & data) {
++            const auto & val = data.at("decensor_strength");
++            if (val.is_null()) {
++                ctx.params.decensor_strength.reset();
++                return;
++            }
++            if (!val.is_number() || val.is_boolean()) {
++                throw std::invalid_argument("invalid value for \"decensor_strength\" (expected finite number)");
++            }
++            const float s = val.get<float>();
++            if (!std::isfinite(s)) {
++                throw std::invalid_argument("invalid value for \"decensor_strength\" (expected finite number)");
++            }
++            ctx.params.decensor_strength = (s == 0.0f) ? 0.0f : s;
++        }));
++
+     add((new field_str("reasoning_budget_start_tag"))
+         ->set_desc("Token string marking the start of the reasoning budget section")
+         ->set_handler([&](field_eval_context & ctx, const json & data) {
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index a76fa20..9d338ba 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -352,7 +352,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+     if (tokens.empty() || state.data.main.empty()) {
+         return false;
+     }
+-    if (!are_lora_equal(state.prompt.lora, lora)) {
++    if (!are_lora_equal(state.prompt.lora, lora) || !are_decensor_equal(state.prompt.decensor_strength, decensor_strength)) {
+         stats.n_skips_lora++;
+         return false;
+     }
+@@ -666,6 +666,12 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
+     }
+     compat_add(buf, params.control_vector_layer_start);
+     compat_add(buf, params.control_vector_layer_end);
++    compat_add(buf, (int32_t) params.control_vector_mode);
++    compat_add(buf, params.decensor_spec);
++    if (!params.decensor_spec.empty()) {
++        compat_add_file(buf, params.decensor_prompts);
++        compat_add(buf, params.decensor_strength);
++    }
+ 
+     compat_add(buf, (uint8_t) params.swa_full);
+ 
+@@ -701,7 +707,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end(); ++it) {
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && are_decensor_equal(it->prompt.decensor_strength, prompt.decensor_strength)) {
+             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+             return nullptr;
+         }
+@@ -726,7 +732,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end();) {
+         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && are_decensor_equal(it->prompt.decensor_strength, prompt.decensor_strength)) {
+             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+ 
+             it = states.erase(it);
+@@ -792,9 +798,9 @@ void server_prompt_cache::pop_oldest() {
+     states.pop_front();
+ }
+ 
+-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
+-    // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+-    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best, float decensor_strength_new) const {
++    // a prompt made with another lora config or decensor strength is cleared before the new one starts, so it counts as empty
++    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new) || !are_decensor_equal(prompt.decensor_strength, decensor_strength_new);
+ 
+     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+ 
+@@ -811,6 +817,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+             continue;
+         }
++        if (!are_decensor_equal(it->prompt.decensor_strength, decensor_strength_new)) {
++            SRV_TRC("   - prompt with length %7zu, skipping, other decensor strength\n", it->prompt.tokens.size());
++            continue;
++        }
+ 
+         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+ 
+@@ -835,26 +845,27 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+     return it_best;
+ }
+ 
+-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
++bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot, float decensor_strength_new) const {
+     int lcp = 0;
+     float f_keep = -1.0f;
+-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
++    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep, decensor_strength_new) != states.cend()) {
+         return true;
+     }
+ 
+-    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
++    return disk && !lora_should_clear_cache(disk->lora, lora_new) && are_decensor_equal(disk->decensor_strength, decensor_strength_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+ }
+ 
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, float decensor_strength_new) {
+     int lcp_best = 0;
+     float f_keep_best = -1.0f;
+-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
++    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best, decensor_strength_new);
+ 
+-    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
++    if (disk && !lora_should_clear_cache(disk->lora, lora_new) && are_decensor_equal(disk->decensor_strength, decensor_strength_new)) {
+         server_prompt_cache_state state;
+         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
+             state.prompt.lora = disk->lora;
++            state.prompt.decensor_strength = disk->decensor_strength;
+             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
+             states.push_back(std::move(state));
+             it_found = std::prev(states.cend());
+@@ -983,7 +994,7 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
+     return res;
+ }
+ 
+-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
++server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, float decensor_strength) const {
+     const server_slot_info * ret = nullptr;
+ 
+     bool update_cache = false;
+@@ -1041,11 +1052,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+                 continue;
+             }
+ 
+-            // the task would clear this slot, its state cannot be reused with another lora config
++            // the task would clear this slot, its state cannot be reused with another lora config or decensor strength
+             if (lora_should_clear_cache(slot.prompt->lora, lora)) {
+                 SLT_TRC(slot, "%s", " - skipping, other lora config\n");
+                 continue;
+             }
++            if (!are_decensor_equal(slot.prompt->decensor_strength, decensor_strength)) {
++                SLT_TRC(slot, "%s", " - skipping, other decensor strength\n");
++                continue;
++            }
+ 
+             // fraction of the Longest Common Prefix length with respect to the input prompt length
+             const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+@@ -1106,7 +1121,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     // the checks above only tell if the outgoing state is worth saving
+     // the cache can still hold a better start for this task, so ask it
+-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
++    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx, decensor_strength);
+ 
+     return { ret->id, update_cache };
+ }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index f32a470..8d31a03 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -31,6 +31,9 @@ struct server_prompt {
+     // TODO: slot files do not store it
+     std::vector<common_adapter_lora_info> lora;
+ 
++    // the decensor projection strength that the tokens were processed with (0.0 when disabled or strength=0)
++    float decensor_strength = 0.0f;
++
+     // tokens before the first user message (the system prompt), -1 if not known
+     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
+     int32_t n_system = -1;
+@@ -54,6 +57,7 @@ struct server_prompt {
+             tokens.clone(),
+             checkpoints,
+             lora,
++            decensor_strength,
+             n_system,
+             last_user_pos,
+             last_user_end,
+@@ -126,6 +130,9 @@ struct server_prompt_cache_disk {
+     // the lora config at startup, the disk only holds the states made with it
+     std::vector<common_adapter_lora_info> lora;
+ 
++    // the decensor strength at startup, the disk only holds the states made with it
++    float decensor_strength = 0.0f;
++
+     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
+     bool save(const server_prompt_cache_state & state);
+ 
+@@ -197,14 +204,15 @@ struct server_prompt_cache {
+     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
+     // lcp: the common prefix of that state with `tokens_new`
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
++    // decensor_strength_new: the decensor strength of the new prompt, states made with another strength are skipped
++    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best, float decensor_strength_new = 0.0f) const;
+ 
+     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
+-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
++    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot, float decensor_strength_new = 0.0f) const;
+ 
+     // restore the result of find_better into the slot `id_slot`
+     // n_ctx_slot: longer prompts are not loaded from the disk
+-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
++    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, float decensor_strength_new = 0.0f);
+ 
+     void update();
+ 
+@@ -279,7 +287,7 @@ struct server_slot_sched {
+     // lora: the lora config of the task
+     // prompt_cache: nullptr if disabled
+     // no slot while a request is paused
+-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
++    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, float decensor_strength = 0.0f) const;
+ 
+     // id_slot: the slot of the task
+     // n_have: tokens of the task that its slot already has
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 9462e74..e807dee 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -98,6 +98,7 @@ struct task_params {
+     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
+ 
+     std::map<int, float> lora; // mapping adapter ID -> scale
++    std::optional<float> decensor_strength; // per-request override; std::nullopt = use --decensor-strength
+ 
+     std::vector<std::string> antiprompt;
+     std::vector<std::string> response_fields;

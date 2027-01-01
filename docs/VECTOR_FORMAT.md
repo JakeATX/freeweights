@@ -20,6 +20,7 @@ Every generated map writes both standard `llama.cpp` control-vector metadata (so
 | `decensor.n_embd` | `int32` | `2048` | Residual stream hidden dimension (`n_embd`) |
 | `decensor.n_layer` | `int32` | `40` | Total layer count of source model |
 | `decensor.model_hash` | `string` | `"8b823b16fea2d256"` | Deterministic 16-hex-char FNV-1a fingerprint of the source GGUF |
+| `decensor.prompts_hash` | `string` | `"2e912e527550ebd5"` | Present only when extracted with `--decensor-prompts`; 16-hex-char FNV-1a hash of the JSON file contents |
 | `decensor.modes` | `string` | `"think-off,think-on,think-end"` | Comma-separated extraction modes corresponding to columns `0..n_dir-1` |
 | `decensor.method` | `string` | `"prose_pc32_gs_v1"` | Basis construction method (FP64 Gram-matrix top-32 harmless/prose PCA + Gram-Schmidt) |
 
@@ -32,15 +33,15 @@ Only the selected active layers (typically up to 22 evenly spaced layers across 
 - **Tensor name:** `direction.<il>` where `<il>` is the **1-based** layer index (`1 <= il < n_layer`, e.g., `direction.8` through `direction.33`).
 - **Tensor type:** `GGML_TYPE_F32`
 - **Tensor shape:**
-  - Single-mode models (no `enable_thinking` toggle in chat template): 1D `[n_embd]`
-  - Dual-thinking models (`think-off`, `think-on`, and optional `think-end` close tag): 2D `[n_embd, n_dir]` where `n_dir` is `2` or `3` (`ne[0] = n_embd`, `ne[1] = n_dir`). Each column `j` is stored contiguously in `F32`.
+  - Single-mode models (no `enable_thinking` toggle and no recipient-routed reasoning channel): 1D `[n_embd]`
+  - Dual-thinking models (`think-off`, `think-on`, and optional `think-end` close tag — detected for both `enable_thinking` toggle templates and recipient-routed templates using `<|start|>assistant` + `to=self<|message|>` / `to=user<|message|>` + `<|eom|>`): 2D `[n_embd, n_dir]` where `n_dir` is `2` or `3` (`ne[0] = n_embd`, `ne[1] = n_dir`). Each column `j` is stored contiguously in `F32`.
 - **Runtime orthonormalization:** On load, `llama_adapter_cvec::orthonormalize_layer` re-runs modified Gram-Schmidt in FP64 per active layer and builds the scaled transpose `D_t [n_dir, n_embd]` so even user-authored or multi-file concatenated `--control-vector` bases remain strictly orthonormal (`D^T D = I`).
 
 ---
 
 ## 3. Model Hash (`decensor.model_hash`) & Local Cache
 
-For `--decensor` (`auto`), the exact-match local cache key is a deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex digits (`<hash>.gguf`):
+For `--decensor` (`auto`), the exact-match local cache key is a deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex digits (`<hash>.gguf`, or `<hash>-p<prompts_hash>.gguf` when `--decensor-prompts FILE.json` is supplied — remote `pull` is skipped in that mode because hub maps use the built-in prompts):
 
 1. Domain prefix `"decensor-v1"`
 2. Model dimensions & metadata: `n_embd`, `n_layer`, `n_vocab`, `n_params`, `model_size`, `general.architecture`, `general.name`, `general.file_type`, `general.quantization_version`, `tokenizer.chat_template`

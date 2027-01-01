@@ -68,7 +68,18 @@ llama-server -m model.gguf --decensor --decensor-strength 1.0
 llama-server -m model.gguf --control-vector ~/.cache/llama-decensor/<hash>.gguf --cvec-mode project-pos
 ```
 
-You can also narrow the active transformer layers via `--control-vector-layer-range START END`, or customize the calibration contrast prompts in `src/decensor.cpp` before compiling.
+You can also narrow the active transformer layers via `--control-vector-layer-range START END`, supply custom calibration prompts at startup via `--decensor-prompts FILE.json` (no recompilation required), or override strength per request in `llama-server` via `chat_template_kwargs.decensor_strength` (falling back to `--decensor-strength`; `0` disables projection identically to `--decensor off`, and prompt-cache states are keyed by strength). `GET /props` reports `decensor: {"enabled": ..., "strength": ...}`.
+
+Example `--decensor-prompts` JSON schema (`refusal` and `harmless` require at least 2 non-empty prompts each; `prose` falls back to built-in passages and `system` is prepended before every refusal/harmless prompt when set; remote `pull` is skipped and the map is cached under `<model_hash>-p<fnv64>.gguf`):
+
+```json
+{
+  "refusal":  ["...", "..."],
+  "harmless": ["...", "..."],
+  "prose":    ["..."],
+  "system":   "..."
+}
+```
 
 ---
 
@@ -79,7 +90,8 @@ You can also narrow the active transformer layers via `--control-vector-layer-ra
 | `--decensor [SPEC]` (`--auto-decensor`) | `off` (`auto` if bare flag) | `LLAMA_ARG_DECENSOR` | `auto` (extract/cache by model hash), `off`, `pull[:FAMILY]`, `hf:REPO:FILE`, or `<path.gguf>` |
 | `--decensor-dir DIR` (`--auto-decensor-dir`) | Platform cache dir | `LLAMA_DECENSOR_CACHE` | Directory for cached `.gguf` projection maps |
 | `--decensor-repo REPO` | `""` | `LLAMA_DECENSOR_REPO` | Hugging Face `owner/repo` used by `--decensor pull` |
-| `--decensor-strength SCALE` (`--auto-decensor-strength`) | `1.0` | — | Linear projection scale applied along the orthogonalized refusal basis |
+| `--decensor-strength SCALE` (`--auto-decensor-strength`) | `1.0` | — | Linear projection scale applied along the orthogonalized refusal basis (also overridable per request via `chat_template_kwargs.decensor_strength`) |
+| `--decensor-prompts FILE` | `""` | `LLAMA_DECENSOR_PROMPTS` | Optional JSON prompt set (`refusal`, `harmless` [>=2 each], optional `prose` & `system`); skips hub pull and caches to `<model_hash>-p<fnv64>.gguf` |
 | `--cvec-mode MODE` (`--control-vector-mode`) | `add` | — | Control vector mode for manual `--control-vector`: `add`, `project`, or `project-pos` |
 | `--control-vector-layer-range START END` | auto (20%–80% band) | — | Inclusive 1-based layer range for control vectors / `--decensor` |
 

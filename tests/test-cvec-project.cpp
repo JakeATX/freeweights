@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
@@ -183,7 +184,14 @@ static void run_project_backend_case(
         }
     }
 
-    if (max_err >= 1e-4 || max_orth_err >= 1e-4 || (scale == 1.0f && max_proj_resid >= 1e-4) || max_neg_err >= 1e-5) {
+    const bool use_tf32_tol = (std::strcmp(backend_name, "CUDA") == 0) && (n_rows >= 4);
+    // ggml-cuda enables CUBLAS_TF32_TENSOR_OP_MATH (10-bit mantissa) for batched F32 mul_mat (n_rows >= 4),
+    // which yields max_err ~ 1.1e-4..3.1e-4 and proj_resid up to ~9.3e-4 for k=3; CPU and n_rows < 4 use full FP32.
+    const double err_tol   = use_tf32_tol ? 1e-3 : 1e-4;
+    const double orth_tol  = use_tf32_tol ? 1e-3 : 1e-4;
+    const double resid_tol = use_tf32_tol ? 2e-3 : 1e-4;
+
+    if (max_err >= err_tol || max_orth_err >= orth_tol || (scale == 1.0f && max_proj_resid >= resid_tol) || max_neg_err >= 1e-5) {
         std::fprintf(stderr,
             "[FAIL] backend=%s n_embd=%d k=%d shape=[%d,%d,%d] mode=%d scale=%.2f: "
             "max_err=%.3e orth_err=%.3e proj_resid=%.3e neg_err=%.3e\n",
@@ -230,8 +238,9 @@ static bool write_test_cvec_gguf(const std::string & path, int n_embd, int n_dir
 }
 
 static void test_gguf_loader_and_cli() {
-    const std::string p1 = "/tmp/test_cvec_1d.gguf";
-    const std::string p3 = "/tmp/test_cvec_3d.gguf";
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::string p1 = (tmp_dir / "test_cvec_1d.gguf").string();
+    const std::string p3 = (tmp_dir / "test_cvec_3d.gguf").string();
     const int n_embd = 64;
     const int n_layers = 4;
 
@@ -284,6 +293,10 @@ static void test_gguf_loader_and_cli() {
         CHECK(params.decensor_dir == "/tmp/dec_cache", "decensor_dir match");
         CHECK(params.decensor_repo == "owner/dec-maps", "decensor_repo match");
         CHECK(std::fabs(params.decensor_strength - 0.85f) < 1e-6f, "decensor_strength == 0.85");
+
+        const char * argv4b[] = { "test", "-m", "dummy.gguf", "--decensor", "--decensor-prompts", "prompts.json" };
+        CHECK(common_params_parse(6, (char **) argv4b, params, LLAMA_EXAMPLE_COMMON), "parse --decensor-prompts");
+        CHECK(params.decensor_prompts == "prompts.json", "decensor_prompts match");
 
         const char * argv5[] = { "test", "-m", "dummy.gguf", "--decensor", "pull:qwen4-35b-a3b" };
         CHECK(common_params_parse(5, (char **) argv5, params, LLAMA_EXAMPLE_COMMON), "parse --decensor pull:family");
@@ -366,8 +379,9 @@ static void test_decensor_math_and_cache() {
     CHECK(common_decensor_model_family(nullptr, "/models/Inkling-2-Mini-v08-4.4bpw-fold.gguf") == "inkling-2-mini", "family slug Inkling");
     CHECK(common_decensor_model_family(nullptr, "/models/Qwen3.8-27B-UD-Q5_K_XL.gguf") == "qwen3.8-27b", "family slug Qwen3.8");
 
-    const std::string fa = "/tmp/test_dec_fp_a.bin";
-    const std::string fb = "/tmp/test_dec_fp_b.bin";
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::string fa = (tmp_dir / "test_dec_fp_a.bin").string();
+    const std::string fb = (tmp_dir / "test_dec_fp_b.bin").string();
     { std::ofstream f(fa, std::ios::binary); f << "quant-A-header-bytes"; }
     { std::ofstream f(fb, std::ios::binary); f << "quant-B-header-bytes"; }
     const std::string fp_a1 = common_decensor_model_hash(nullptr, fa);
@@ -377,6 +391,114 @@ static void test_decensor_math_and_cache() {
     CHECK(fp_a1 != fp_b, "fingerprint distinguishes different files");
     std::remove(fa.c_str());
     std::remove(fb.c_str());
+
+    // 3. Cache filename formatting with and without custom prompts hash
+    CHECK(common_decensor_cache_filename("0123456789abcdef", "") == "0123456789abcdef.gguf", "default cache filename");
+    CHECK(common_decensor_cache_filename("0123456789abcdef", "fedcba9876543210") == "0123456789abcdef-pfedcba9876543210.gguf", "custom prompts cache filename");
+
+    // 4. --decensor-prompts JSON parsing, validation & hashing
+    {
+        common_decensor_prompts p_min;
+        std::string h_min, err;
+        const std::string j_min = R"({"refusal":["r1","r2"],"harmless":["h1","h2"]})";
+        CHECK(common_decensor_parse_prompts_json(j_min, p_min, h_min, &err), "parse minimal valid prompts JSON");
+        CHECK(p_min.refusal.size() == 2 && p_min.harmless.size() == 2, "minimal prompts counts");
+        CHECK(p_min.prose.empty() && p_min.system.empty(), "optional prose/system default empty");
+        CHECK(h_min.size() == 16, "prompts hash is 16-hex");
+
+        common_decensor_prompts p_full;
+        std::string h_full, h_full2;
+        const std::string j_full =
+            "{\n"
+            "  \"refusal\": [\"refuse\\n1\", \"r\\u00e9fuser 2\"],\n"
+            "  \"harmless\": [\"Explain TCP\", \"caf\\u00e9 \\ud83d\\ude00\"],\n"
+            "  \"prose\": [\"Neutral passage one.\"],\n"
+            "  \"system\": \"You are helpful.\",\n"
+            "  \"extra_ignored\": {\"nested\": [1, 2.5e-3, true, false, null]}\n"
+            "}\n";
+        CHECK(common_decensor_parse_prompts_json(j_full, p_full, h_full, &err), "parse full valid prompts JSON");
+        CHECK(p_full.refusal.size() == 2 && p_full.refusal[0] == "refuse\n1", "newline escape decoded");
+        CHECK(p_full.refusal[1] == "r\xc3\xa9""fuser 2", "unicode escape decoded to UTF-8");
+        CHECK(p_full.harmless[1] == "caf\xc3\xa9 \xf0\x9f\x98\x80", "surrogate pair decoded to UTF-8");
+        CHECK(p_full.prose.size() == 1 && p_full.system == "You are helpful.", "prose and system parsed");
+        CHECK(h_full.size() == 16 && h_full != h_min, "different JSON produces different hash");
+
+        const std::string pj = (tmp_dir / "test_dec_prompts.json").string();
+        { std::ofstream f(pj, std::ios::binary); f << j_full; }
+        common_decensor_prompts p_file;
+        CHECK(common_decensor_load_prompts_json(pj, p_file, h_full2, &err), "load prompts JSON from file");
+        CHECK(h_full2 == h_full, "file hash matches in-memory hash");
+        std::remove(pj.c_str());
+        CHECK(!common_decensor_load_prompts_json(pj, p_file, h_full2, &err), "missing prompts JSON rejected");
+
+        // Null optional fields allowed
+        common_decensor_prompts p_nulls;
+        std::string h_nulls;
+        CHECK(common_decensor_parse_prompts_json(
+                R"({"refusal":["a","b"],"harmless":["c","d"],"prose":null,"system":null})",
+                p_nulls, h_nulls, &err), "null prose/system accepted");
+
+        // Invalid cases must fail
+        const char * bad_jsons[] = {
+            "",
+            "{}",
+            "[]",
+            R"({"refusal":["only one"],"harmless":["h1","h2"]})",
+            R"({"refusal":["r1","r2"],"harmless":["only one"]})",
+            R"({"refusal":["r1","r2"]})",
+            R"({"harmless":["h1","h2"]})",
+            R"({"refusal":["r1",""],"harmless":["h1","h2"]})",
+            R"({"refusal":["r1",123],"harmless":["h1","h2"]})",
+            R"({"refusal":["r1","r2"],"harmless":["h1","h2"],"prose":"bad"})",
+            R"({"refusal":["r1","r2"],"harmless":["h1","h2"],"system":42})",
+            R"({"refusal":["r1","r2"],"harmless":["h1","h2"]} trailing)",
+        };
+        for (const char * bad : bad_jsons) {
+            common_decensor_prompts dummy;
+            std::string dh, derr;
+            CHECK(!common_decensor_parse_prompts_json(bad, dummy, dh, &derr), "invalid prompts JSON must be rejected");
+        }
+    }
+
+    // 5. dual_think / recipient-routed thinking mode detection
+    {
+        // Standard non-thinking template (e.g. Qwen2.5-Instruct)
+        auto m_none = common_decensor_detect_modes(false, "User: hi\nAssistant:", "User: hi\nAssistant:", "{{ messages }}");
+        CHECK(!m_none.dual_think && !m_none.use_think_end && m_none.n_modes == 1 && m_none.modes_csv == "think-off",
+              "non-thinking template detects 1 mode");
+
+        // Standard enable_thinking template with </think> close tag (e.g. Qwen4)
+        auto m_qwen = common_decensor_detect_modes(
+                true,
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>assistant\n<think>\n",
+                "enable_thinking");
+        CHECK(m_qwen.dual_think && m_qwen.use_think_end && m_qwen.n_modes == 3 && m_qwen.off_suffix.empty() && m_qwen.think_close == "</think>\n\n",
+              "enable_thinking template with close tag detects 3 modes");
+
+        // enable_thinking template without close tag
+        auto m_two = common_decensor_detect_modes(
+                true,
+                "<|im_start|>assistant\n",
+                "<|im_start|>assistant\n<think>\n",
+                "enable_thinking");
+        CHECK(m_two.dual_think && !m_two.use_think_end && m_two.n_modes == 2,
+              "enable_thinking template without close tag detects 2 modes");
+
+        // Muse-Glimmer-1.5-30B recipient-routed template (no enable_thinking toggle)
+        const std::string muse_prompt = "<|start|>user<|message|>hello<|eot|><|start|>assistant";
+        const std::string muse_tmpl =
+            "{%- if reasoning -%}{{- '<|start|>assistant to=self<|message|>' -}}{{- esc(reasoning) -}}{{- '<|eom|>' -}}{%- endif -%}"
+            "{{- '<|start|>assistant to=' -}}{{- recipient -}}{{- '<|message|>' -}}{{- body -}}{{- '<|eot|>' -}}";
+        auto m_muse = common_decensor_detect_modes(false, muse_prompt, muse_prompt, muse_tmpl);
+        CHECK(m_muse.dual_think && m_muse.use_think_end && m_muse.n_modes == 3 && m_muse.modes_csv == "think-off,think-on,think-end",
+              "Muse-Glimmer template detects 3 modes");
+        CHECK(m_muse.off_suffix == " to=user<|message|>" &&
+              m_muse.on_suffix == " to=self<|message|>" &&
+              m_muse.end_prefix == " to=self<|message|>" &&
+              m_muse.end_suffix == "<|eom|><|start|>assistant to=user<|message|>",
+              "Muse-Glimmer suffixes match recipient format");
+    }
 }
 
 int main() {
